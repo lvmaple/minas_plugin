@@ -284,6 +284,7 @@ class SocatClient:
         # for all subsequent connections. Do not fall back after TLS failure.
         self.ctx = ssl.create_default_context(cafile=str(self.ca))
         self.ctx.load_cert_chain(str(self.cert), str(self.key))
+        # 探测握手期间关闭主机名匹配（仅此一次），正式连接恢复全量校验
         self.ctx.check_hostname = False
         try:
             with socket.create_connection((connection.host, 443), timeout=10) as raw:
@@ -381,6 +382,7 @@ class SocatClient:
                         if not 200 <= response.status < 300:
                             raise ValueError("HTTP %s" % response.status)
                         body = json.load(response)
+
             webdav = body["data"]["webDAV"]
             cred = f"{webdav['username']}:{webdav['password']}"
             self._webdav_auth = "Basic " + base64.b64encode(cred.encode()).decode()

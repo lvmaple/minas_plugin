@@ -272,8 +272,3 @@ class SocatTlsIntegrationTests(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 deploy.SocatClient(connection)
         self.assertIsInstance(caught.exception.__cause__, ssl.SSLCertVerificationError)
-
-
-if __name__ == "__main__":
-    unittest.main()
-

@@ -26,3 +26,7 @@ xiaomi-nas-plugin-pcbackup/tools/dev_data*/
 代码审查-*.md
 
 /docs-local/
+
+# 本地浏览器自动化临时目录
+/.playwright-cli/
+/.playwright-tmp/
