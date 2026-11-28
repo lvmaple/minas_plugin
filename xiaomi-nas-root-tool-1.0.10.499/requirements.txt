@@ -1,0 +1,3 @@
+# xiaomi-nas-root-tool 依赖
+# Python 3.9+；全部使用标准库，无需安装任何第三方包
+
