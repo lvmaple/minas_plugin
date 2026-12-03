@@ -11,6 +11,11 @@ IMAGE=ghcr.io/agalwood/motrix-server:2.0.0-beta.40
 CONTAINER=motrix-server
 PORT=8080
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+BOOT_REGISTRATION="$ROOT/deploy/boot_registration.py"
+[ -f "$BOOT_REGISTRATION" ] || BOOT_REGISTRATION="$ROOT/../nas-recovery/boot_registration.py"
+[ -f "$BOOT_REGISTRATION" ] || { echo 'Package missing boot_registration.py' >&2; exit 1; }
+BOOT_HELPER="$(dirname "$BOOT_REGISTRATION")/plugincenter-boot.sh"
+[ -f "$BOOT_HELPER" ] || { echo 'Package missing plugincenter-boot.sh' >&2; exit 1; }
 HOME_DIR="/home/${USER_NAME}/plugin/${PLUGIN}"
 BACKUP_DIR="/data/backup/plugins/${PLUGIN}"
 WWW_DIR="/data/plugin/www/${USER_NAME}"
@@ -95,14 +100,20 @@ else
   create_container
 fi
 
-echo '==> Enable Motrix container outbound network'
+echo '==> Install Motrix outbound network helper'
+# The Web proxy unit runs this copy as root before it starts; never leave it half-written.
 mkdir -p "$BACKUP_DIR"
-cp "$ROOT/deploy/ensure-egress.sh" "$BACKUP_DIR/ensure-egress.sh"
-chmod 755 "$BACKUP_DIR/ensure-egress.sh"
-/bin/sh "$BACKUP_DIR/ensure-egress.sh"
+chmod 755 "$BACKUP_DIR"
+(
+  staged_helper="$(mktemp "$BACKUP_DIR/.ensure-egress.sh.XXXXXX")"
+  trap 'rm -f "$staged_helper"' EXIT
+  trap 'exit 1' HUP INT TERM
+  cp "$ROOT/deploy/ensure-egress.sh" "$staged_helper"
+  chmod 755 "$staged_helper"
+  mv -f "$staged_helper" "$BACKUP_DIR/ensure-egress.sh"
+)
 
 echo '==> Install Xiaomi plugin entry'
-mkdir -p "$HOME_DIR/src/ui" "$HOME_DIR/src/files" "$HOME_DIR/scripts" "$HOME_DIR/licenses" "$BACKUP_DIR" "$WWW_DIR" /data/plugin/www/icon
 WS_TICKET_FILE="$BACKUP_DIR/ws-ticket"
 if [ ! -s "$WS_TICKET_FILE" ]; then
   python3 - "$WS_TICKET_FILE" <<'PY'
@@ -112,39 +123,190 @@ path.write_text(secrets.token_hex(32), encoding='ascii')
 path.chmod(0o600)
 PY
 fi
-WS_TICKET="$(cat "$WS_TICKET_FILE")"
-cp "$ROOT/INFO" "$HOME_DIR/INFO"
-cp -a "$ROOT/licenses/." "$HOME_DIR/licenses/"
-cp -a "$ROOT/src/ui/." "$HOME_DIR/src/ui/"
-python3 "$ROOT/deploy/patch-web-assets.py" "$HOME_DIR/src/ui" "$UID_NUM" "$WS_TICKET"
-cp "$ROOT/src/files/web_proxy.py" "$HOME_DIR/src/files/web_proxy.py"
-cp "$ROOT/scripts/control" "$HOME_DIR/scripts/control"
-chmod 755 "$HOME_DIR/scripts/control" "$HOME_DIR/src/ui/motrix.cgi"
-chown -R "${USER_NAME}:${USER_NAME}" "$HOME_DIR"
+PLUGIN_GID="$(id -g "$USER_NAME")"
+python3 - "$HOME_DIR" "$BACKUP_DIR" "$ROOT" "$LIST_FILE" "$BOOT_REGISTRATION" "$UID_NUM" "$USER_NAME" "$PLUGIN_GID" <<'PYSNAPSHOT'
+import fcntl, json, os, re, runpy, shutil, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+home, backup, package, list_path, boot_registration = map(Path, sys.argv[1:6])
+uid, user, gid = sys.argv[6:]
+deploy = package / 'deploy'
+current = backup / 'motrix'
+previous = backup / '.motrix-previous'
+previous_home = home.with_name('.motrix-repair-previous')
+staging = backup / '.motrix-staging'
+staged_snapshot = staging / 'motrix'
+
+def remove(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+def copy(source, destination):
+    subprocess.run(['cp', '-a', str(source), str(destination)], check=True)
+
+def publish(source, destination, retained):
+    if destination.exists() or destination.is_symlink():
+        remove(retained)
+        destination.rename(retained)
+    try:
+        source.rename(destination)
+    except OSError:
+        if retained.exists() or retained.is_symlink():
+            retained.rename(destination)
+        raise
+
+def prepare_home(candidate):
+    existing = home if home.is_dir() else previous_home
+    if existing.is_dir() and not existing.is_symlink():
+        copy(existing, candidate)
+    else:
+        candidate.mkdir()
+
+    for name in ('src', 'scripts'):
+        directory = candidate / name
+        if directory.is_symlink() or not directory.is_dir():
+            remove(directory)
+            directory.mkdir()
+    for name in ('src/ui', 'src/files', 'licenses', 'INFO'):
+        remove(candidate / name)
+        copy(package / name, candidate / name)
+    ticket = (backup / 'ws-ticket').read_text(encoding='ascii').strip()
+    patched = subprocess.run([sys.executable, str(deploy / 'patch-web-assets.py'),
+                              str(candidate / 'src/ui'), uid, ticket])
+    if patched.returncode != 0:
+        raise SystemExit('Motrix deployment: asset validation failed')
+    (candidate / 'src/ui/motrix.cgi').chmod(0o755)
+    owner = f'{user}:{user}'
+    subprocess.run(['chown', owner, str(candidate), str(candidate / 'INFO'), str(candidate / 'src')], check=True)
+    subprocess.run(['chown', '-R', owner, str(candidate / 'src/ui'), str(candidate / 'src/files'),
+                    str(candidate / 'licenses'), str(candidate / 'scripts')], check=True)
+    subprocess.run([sys.executable, '-I', '-B', str(boot_registration), str(candidate), 'motrix', gid,
+                    '--scripts-from', str(package / 'scripts')], check=True)
+
+def publish_home(candidate, parked):
+    if not home.is_dir() or home.is_symlink():
+        publish(candidate, home, previous_home)
+        return
+
+    # Move only package-managed files. Running processes keep their runtime directories.
+    for name in ('etc', 'var', 'tmp'):
+        prepared, installed = candidate / name, home / name
+        if not prepared.is_dir():
+            continue
+        if not installed.exists():
+            prepared.rename(installed)
+        elif name == 'tmp':
+            expected = prepared.stat()
+            fd = os.open(installed, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                actual = os.fstat(fd)
+                if (actual.st_uid, actual.st_gid) != (expected.st_uid, expected.st_gid):
+                    os.fchown(fd, expected.st_uid, expected.st_gid)
+                if stat.S_IMODE(actual.st_mode) != stat.S_IMODE(expected.st_mode):
+                    os.fchmod(fd, stat.S_IMODE(expected.st_mode))
+            finally:
+                os.close(fd)
+
+    managed = ('src', 'scripts', 'licenses', 'INFO')
+    parked.mkdir()
+    removed, published = [], []
+    try:
+        # INFO is removed first and published last, so restore detects an interrupted switch.
+        for name in reversed(managed):
+            path = home / name
+            if path.exists() or path.is_symlink():
+                path.rename(parked / name)
+                removed.append(name)
+        for name in managed:
+            (candidate / name).rename(home / name)
+            published.append(name)
+    except OSError:
+        for name in reversed(published):
+            (home / name).rename(candidate / name)
+        for name in reversed(removed):
+            (parked / name).rename(home / name)
+        raise
+
+backup_stat = backup.lstat()
+if not stat.S_ISDIR(backup_stat.st_mode) or backup_stat.st_uid != os.geteuid() or backup_stat.st_mode & 0o022:
+    raise SystemExit(f'{backup} must be an administrator-owned directory that others cannot write')
+
+os.makedirs('/run/lock', exist_ok=True)
+with open('/run/lock/minas-plugin-restore.lock', 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    home.parent.mkdir(parents=True, exist_ok=True)
+    remove(staging)
+    with tempfile.TemporaryDirectory(prefix='.motrix-deploy-', dir=home.parent) as work:
+        candidate = Path(work) / 'home'
+        prepare_home(candidate)
+
+        # Preserve file ownership and permissions without merging in stale files.
+        staging.mkdir(mode=0o700)
+        try:
+            staged_snapshot.mkdir(mode=0o700)
+            staged_snapshot.chmod(0o700)
+            copy(candidate, staged_snapshot / 'home')
+            info = json.loads((candidate / 'INFO').read_text(encoding='utf-8'))
+            frontend = json.loads((candidate / 'src/ui/config').read_text(encoding='utf-8'))
+            if not isinstance(info, dict) or not isinstance(frontend, dict):
+                raise SystemExit('Motrix deployment: INFO and src/ui/config must be JSON objects')
+            timestamp = int(time.time())
+            info['timestamp'] = timestamp
+            entry = {
+                'resource': {'mpk': f'{home}/INFO', 'icon': '/icon/motrix.icon', 'preview': []},
+                'status': 'running', 'install': True, 'upgrade': False, 'enable': True,
+                'changetime': timestamp, 'icon': '/icon/motrix.icon', 'progress': '100',
+                'frontend': frontend, 'info': info,
+            }
+            entry_file = staging / 'list-entry.json'
+            entry_file.write_text(json.dumps({'motrix': entry}, ensure_ascii=False, indent=1), encoding='utf-8')
+            shutil.copyfile(entry_file, staged_snapshot / entry_file.name)
+            listing = json.loads(list_path.read_text(encoding='utf-8')) if list_path.is_file() else {}
+            listing['motrix'] = entry
+            write_json = runpy.run_path(str(boot_registration))['write_json']
+            list_path.parent.mkdir(parents=True, exist_ok=True)
+
+            for name in ('install-web-proxy.sh', 'motrix-nginx.conf.tmpl'):
+                shutil.copyfile(deploy / name, staged_snapshot / name)
+            shutil.copyfile(boot_registration, staging / 'boot_registration.py')
+            (staging / 'boot_registration.py').chmod(0o600)
+            shutil.copyfile(deploy / 'restore.sh', staging / 'restore.sh')
+            (staging / 'restore.sh').chmod(0o755)
+
+            # The fallback-aware restore script can repair an interrupted managed-file switch.
+            for name in ('boot_registration.py', 'restore.sh'):
+                (staging / name).replace(backup / name)
+            publish(staged_snapshot, current, previous)
+            try:
+                publish_home(candidate, Path(work) / 'old-files')
+            except OSError:
+                current.rename(staged_snapshot)
+                if previous.exists() or previous.is_symlink():
+                    previous.rename(current)
+                raise
+            entry_file.replace(backup / entry_file.name)
+            write_json(list_path, listing)
+            remove(previous)
+            remove(previous_home)
+            print('Plugin registered in', list_path)
+        finally:
+            shutil.rmtree(staging)
+    for orphan in home.parent.glob('.motrix-*'):
+        if re.fullmatch(r'\.motrix-(?:deploy|repair)-[a-z0-9_]{8}', orphan.name):
+            try:
+                metadata = orphan.lstat()
+            except FileNotFoundError:
+                continue
+            if (stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                    and stat.S_IMODE(metadata.st_mode) == 0o700):
+                shutil.rmtree(orphan)
+PYSNAPSHOT
+mkdir -p "$WWW_DIR" /data/plugin/www/icon
 ln -sfn "$HOME_DIR/src/ui" "$WWW_DIR/$PLUGIN"
 cp "$HOME_DIR/src/ui/icon.png" "/data/plugin/www/icon/${PLUGIN}.icon"
 chown "${USER_NAME}:${USER_NAME}" "/data/plugin/www/icon/${PLUGIN}.icon"
-
-python3 - "$LIST_FILE" "$HOME_DIR" "$BACKUP_DIR" "$UID_NUM" <<'PY'
-import json, os, sys, time
-list_path, home, backup, uid = sys.argv[1:5]
-info = json.load(open(os.path.join(home, 'INFO'), encoding='utf-8'))
-frontend = json.load(open(os.path.join(home, 'src/ui/config'), encoding='utf-8'))
-info['timestamp'] = int(time.time())
-entry = {
-  'resource': {'mpk': f'{home}/INFO', 'icon': '/icon/motrix.icon', 'preview': []},
-  'status': 'running', 'install': True, 'upgrade': False, 'enable': True,
-  'changetime': int(time.time()), 'icon': '/icon/motrix.icon', 'progress': '100',
-  'frontend': frontend, 'info': info,
-}
-data = json.load(open(list_path, encoding='utf-8')) if os.path.isfile(list_path) else {}
-data['motrix'] = entry
-with open(list_path, 'w', encoding='utf-8') as f:
-  json.dump(data, f, ensure_ascii=False, indent=1)
-with open(os.path.join(backup, 'list-entry.json'), 'w', encoding='utf-8') as f:
-  json.dump({'motrix': entry}, f, ensure_ascii=False, indent=1)
-print('Plugin registered in', list_path)
-PY
 
 for f in /etc/config/plugin /data/etc/upper/config/plugin; do
   if [ -f "$f" ]; then
@@ -158,12 +320,6 @@ PY
   fi
 done
 
-mkdir -p "$BACKUP_DIR/motrix"
-cp -a "$HOME_DIR/." "$BACKUP_DIR/motrix/"
-cp "$ROOT/deploy/restore.sh" "$BACKUP_DIR/restore.sh"
-cp "$ROOT/deploy/install-web-proxy.sh" "$BACKUP_DIR/install-web-proxy.sh"
-cp "$ROOT/deploy/motrix-nginx.conf.tmpl" "$BACKUP_DIR/motrix-nginx.conf.tmpl"
-chmod 755 "$BACKUP_DIR/restore.sh"
 cat > /etc/systemd/system/motrix-restore.service <<UNIT
 [Unit]
 Description=Restore Xiaomi NAS Motrix plugin entry
@@ -185,7 +341,8 @@ systemctl daemon-reload
 systemctl enable motrix-restore.service >/dev/null
 
 echo '==> Install same-origin Web UI bridge'
-/bin/sh "$BACKUP_DIR/install-web-proxy.sh" "$UID_NUM" "$NAS_IP"
+MOTRIX_NGINX_TEMPLATE="$BACKUP_DIR/motrix/motrix-nginx.conf.tmpl" \
+  /bin/sh "$BACKUP_DIR/motrix/install-web-proxy.sh" "$UID_NUM" "$NAS_IP"
 
 echo '==> Wait for health'
 i=0

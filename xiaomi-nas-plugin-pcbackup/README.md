@@ -184,11 +184,13 @@ nginx 规则插在 `location /plugin` **之前**，并带 `client_max_body_size 
 |---|---|
 | ① | 端口注册进 `/etc/config/plugin` 与 `/data/etc/upper/config/plugin` 的 `ports` 表（让系统"认识"插件） |
 | ② | 源码整体备份到 `/data/backup/plugins/pcbackup/`（/data 分区重启不丢） |
-| ③ | `pcbackup-restore.service` 开机自愈：自动恢复插件目录、www 软链、图标、`.list` 注册、systemd 单元并启动服务、nginx 反代 |
+| ③ | `restore.sh` 恢复插件目录、www 软链、图标、`.list` 注册、业务服务和 Nginx 反代；`pcbackup-restore.service` 用于注册 systemd 开机调用 |
 
 运行状态独立保存在 `/data/backup/plugins/pcbackup/state/`，包括任务配置、历史、清单日志、续传计划、分块记录、原生上传身份和收尾回执。首次更新时先停止旧服务，将旧插件 `etc/` 完整复制到临时目录，成功后才发布为状态目录；原 `etc/` 保留。复制失败不会发布半份状态，修复原因后可以重试。状态目录已经存在时始终使用它，不会被源码快照里的旧 `etc/` 覆盖。开发环境直接运行后端时仍可通过 `PCBACKUP_DATA` 指定目录。
 
 开机恢复只生成业务服务配置，最后异步排入启动任务，避免与 `Before=pcbackup.service` 互相等待。四个插件的恢复脚本共用恢复锁，串行合并插件列表和 Nginx 配置；该锁不参与正常备份、上传和收尾。上传仍为 6 并发，目录准备仍为 2 批并发，逐文件刷盘方式不变。
+
+2026-10-26 实机重启核验：现有 `keep-plugins` 定时守护在插件目录缺失后自动调用恢复脚本，四个插件约在开机后 7 分钟恢复，未人工启动插件。PC 备份服务使用上述独立持久状态目录，任务配置、历史、清单、续传记录、原生上传代次及收尾回执的内容摘要与重启前一致，续传接口确认原任务、运行标识和已完成进度保留。四个 systemd 恢复单元本次虽已启用，但没有执行记录，因此本轮实机结果只验证了现有定时守护调用脚本的链路。完整记录见[统一部署说明](../DEPLOY-PLUGINS.md)。
 
 即使极端情况下全部丢失，备份数据与清单也不受影响：
 - 清单双写在备份数据目录（`<数据根>/.pcbackup/manifest.json`），插件目录被清时自动恢复
@@ -246,7 +248,7 @@ python -X utf8 tests/benchmark_pcbackup_context.py --require-fast-path
 | 桌面端插件打不开 | 确认 `.list` 的 url 是数组且带 `#/`；改过 config/.list 必须杀 App 重进 |
 | 页面没有显示新功能 | 检查 `index.html` 中脚本的 `?v=` 版本号；升级时同步改版本号强制刷新 |
 | 想恢复被标记删除的文件 | 在「文件」里找到 `.del` 文件下载，去掉 `.del` 后缀即可 |
-| 服务日志 | NAS 上 `/tmp/pcbackup/server.log` |
+| 服务日志 | NAS 上 `journalctl -u pcbackup.service`（不经 systemd 的手动运行仍写 `/tmp/pcbackup/server.log`） |
 | 端口冲突 | 本插件用 9303（9301 sysmon / 9302 dockerctl），改端口需同步改 INFO、.list、control、nginx |
 
 ## 已知限制

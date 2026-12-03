@@ -6,15 +6,21 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[1]
 DEPLOY = {'pcbackup': 'deploy.sh', 'dockerctl': 'deploy.sh', 'sysmon': 'deploy2.sh'}
+BOOT_REGISTRATION = REPO / 'nas-recovery' / 'boot_registration.py'
+BOOT_HELPER = BOOT_REGISTRATION.with_name('plugincenter-boot.sh')
 
 
 def heredoc(source, tag):
@@ -31,6 +37,11 @@ class PluginPersistenceTests(unittest.TestCase):
         for name in ('etc/systemd/system', 'etc/nginx/conf.d/luci', 'data/plugin/www/icon',
                      'home/u1234/plugin', 'run/lock', 'tmp', 'bin'):
             (self.root / name).mkdir(parents=True)
+        bootstrap = self.root / 'bootstrap'
+        bootstrap.mkdir()
+        for source in (BOOT_REGISTRATION, BOOT_HELPER):
+            (bootstrap / source.name).write_bytes(source.read_bytes().replace(b'\r\n', b'\n'))
+        self.packaged_boot_registration = bootstrap / BOOT_REGISTRATION.name
         self.log = self.root / 'commands'
         self.list_file = self.root / 'data/plugin/u1234.list'
         self.list_file.write_text('{"official": {"keep": true}}')
@@ -45,14 +56,20 @@ fi
 exit 0''')
         for command in ('chown', 'nginx', 'sleep'):
             self.stub(command, 'exit 0')
+        self.stub('curl', '[ "$1" = -fsS ] || exit 2\nexit "${TEST_HEALTH_STATUS:-0}"')
+        self.stub('id', 'case "$1" in\n'
+                  '  -u) printf "%s\\n" "${TEST_PLUGIN_EUID:-0}" ;;\n'
+                  f'  -g) printf "%s\\n" {os.getgid()} ;;\n'
+                  '  *) exit 2 ;;\nesac')
         self.stub('python3', 'exec "' + sys.executable + '" "$@"')
         docker = self.root / 'data/docker/docker'
         docker.parent.mkdir()
-        docker.write_text('#!/bin/sh\nexit 0\n')
+        docker.write_text('#!/bin/sh\nprintf "%s\\n" "docker $*" >> "$TEST_COMMANDS"\nexit 0\n')
         docker.chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.root / 'bin') + os.pathsep + os.environ['PATH'],
                         TEST_COMMANDS=str(self.log))
         self.scripts = {}
+        self.install_stages = {}
         for plugin in (*DEPLOY, 'motrix'):
             self.prepare_plugin(plugin)
 
@@ -80,12 +97,14 @@ exit 0''')
         home = self.home(plugin)
         for name in ('src/ui', 'src/files', 'scripts', 'etc'):
             (home / name).mkdir(parents=True)
-        (home / 'INFO').write_text('{}')
+        shutil.copyfile(package / 'INFO', home / 'INFO')
         (home / 'src/ui/icon.png').write_bytes(b'icon')
         for name in ('src/files/server.sh', 'src/ui/' + plugin + '.cgi', 'scripts/skopeo-container'):
             (home / name).write_text('#!/bin/sh\nexit 0\n')
         control = package / 'scripts/control'
         (home / 'scripts/control').write_text(self.rewrite(control.read_text(encoding='utf-8')))
+        if plugin in DEPLOY:
+            (home / 'src/files/httpd.py').write_text('# fixture\n')
         backup = self.backup(plugin)
         backup.mkdir(parents=True)
         (backup / 'list-entry.json').write_text(json.dumps({plugin: {'restored': True}}))
@@ -97,12 +116,15 @@ exit 0''')
             shutil.copyfile(home / 'INFO', staging / 'INFO')
             shutil.copytree(home / 'scripts', staging / 'scripts')
             content = staging if plugin == 'sysmon' else staging / 'src'
+            ui = package / ('ui' if plugin == 'sysmon' else 'src/ui')
+            shutil.copyfile(ui / 'config', home / 'src/ui/config')
             for directory in ('files', 'ui'):
                 shutil.copytree(home / 'src' / directory, content / directory)
-            stage = source[source.index('echo "==> [2/8]'):source.index('echo "==> [3/8]')]
-            env = dict(self.env, SRC_ROOT=str(staging), HOME_DIR=str(home), PLUGIN=plugin, USER_NAME='u1234')
-            out = subprocess.run(['sh', '-e'], input=self.rewrite(stage), env=env,
-                                 capture_output=True, text=True)
+            stage = source[source.index('echo "==> [2/7]'):source.index('echo "==> [3/7]')]
+            health = next(line for line in source.splitlines() if line.startswith('curl '))
+            snapshot = source[source.index('echo "  ② 发布'):source.index('\nPYPUBLISH\n') + len('\nPYPUBLISH\n')]
+            self.install_stages[plugin] = self.rewrite(stage + health + '\n' + snapshot)
+            out = self.install_stage(plugin, registry=staging / 'u1234.list')
             self.assertEqual(out.returncode, 0, out.stderr)
             restore = heredoc(source, 'RST').replace('__DEPLOY_UID__', '1234').replace('__NAS_UID__', '1234')
             block = re.search(r'cat > "\$RESTORE_UNIT" <<UNIT\n.*?\nUNIT', source, re.S).group()
@@ -111,16 +133,43 @@ exit 0''')
             out = subprocess.run(['sh'], input=block, env=env, capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
         else:
+            source = (package / 'deploy/deploy.sh').read_text(encoding='utf-8')
+            staging = self.root / 'packages/motrix'
+            (staging / 'deploy').mkdir(parents=True)
+            (staging / 'licenses').mkdir()
+            (home / 'src/files/web_proxy.py').write_text('# fixture\n')
+            (home / 'src/ui/index.html').write_text('<!doctype html>')
+            (home / 'src/ui/config').write_text('{}')
+            shutil.copytree(home / 'src', staging / 'src')
+            shutil.copytree(home / 'scripts', staging / 'scripts')
+            shutil.copyfile(home / 'INFO', staging / 'INFO')
+            (staging / 'deploy/patch-web-assets.py').write_text(
+                'from pathlib import Path\nimport sys\n'
+                '(Path(sys.argv[1]) / "patched.js").write_bytes(b"patched by deployment")\n')
+            for name in ('ensure-egress.sh', 'restore.sh', 'install-web-proxy.sh', 'motrix-nginx.conf.tmpl'):
+                shutil.copyfile(package / 'deploy' / name, staging / 'deploy' / name)
+            installer = (package / 'deploy/install-web-proxy.sh').read_text(encoding='utf-8')
+            (staging / 'deploy/install-web-proxy.sh').write_text(self.rewrite(installer))
+            stage_start = source.index("echo '==> Install Motrix outbound network helper'")
+            stage = source[stage_start:source.index('\ncat > /etc/systemd/system/motrix-restore.service', stage_start)]
+            install_list = staging / 'u1234.list'
+            shutil.copyfile(self.list_file, install_list)
+            env = dict(self.env, ROOT=str(staging), HOME_DIR=str(home), BACKUP_DIR=str(backup),
+                       WWW_DIR=str(self.root / 'data/plugin/www/u1234'), PLUGIN=plugin,
+                       UID_NUM='1234', USER_NAME='u1234', BOOT_REGISTRATION=str(self.packaged_boot_registration),
+                       BOOT_HELPER=str(self.packaged_boot_registration.with_name(BOOT_HELPER.name)),
+                       LIST_FILE=str(install_list), PORT='8080')
+            out = subprocess.run(['sh', '-eu'], input=self.rewrite(stage), env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
             restore = (package / 'deploy/restore.sh').read_text(encoding='utf-8')
             # Exercise the real installer too; Docker and nginx are local command stubs.
-            installer = (package / 'deploy/install-web-proxy.sh').read_text(encoding='utf-8')
             (backup / 'install-web-proxy.sh').write_text(self.rewrite(installer))
             shutil.copyfile(package / 'deploy/motrix-nginx.conf.tmpl', backup / 'motrix-nginx.conf.tmpl')
             (backup / 'ws-ticket').write_text('0' * 64)
             state = self.root / 'data/motrix-server/data'
             state.mkdir(parents=True)
             (state / 'operator-token').write_text('fixture-token')
-            (home / 'src/files/web_proxy.py').write_text('# fixture\n')
         script = backup / 'restore.sh'
         script.write_text(self.rewrite(restore))
         self.scripts[plugin] = script
@@ -138,13 +187,14 @@ exit 0''')
     def restore_command(self, plugin):
         return ['sh', str(self.scripts[plugin])] + (['1234', '192.0.2.10'] if plugin == 'motrix' else [])
 
-    def snapshot(self):
-        source = (REPO / 'xiaomi-nas-plugin-pcbackup/deploy/deploy.sh').read_text(encoding='utf-8')
-        block = re.search(r'mkdir -p "\$\{BACKUP_DIR\}"\nrm -rf "\$\{BACKUP_DIR\}/\$\{PLUGIN\}"\ncp -a[^\n]+', source).group()
-        out = subprocess.run(['sh', '-eu'], input=block,
-                             env=dict(self.env, HOME_DIR=str(self.home()), BACKUP_DIR=str(self.backup()), PLUGIN='pcbackup'),
-                             capture_output=True, text=True)
-        self.assertEqual(out.returncode, 0, out.stderr)
+    def install_stage(self, plugin, registry=None, **extra):
+        env = dict(self.env, SRC_ROOT=str(self.root / 'packages' / plugin),
+                   HOME_DIR=str(self.home(plugin)), BACKUP_DIR=str(self.backup(plugin)),
+                   LIST_FILE=str(registry or self.list_file), PLUGIN=plugin, USER_NAME='u1234',
+                   PORT={'sysmon': '9301', 'dockerctl': '9302', 'pcbackup': '9303'}[plugin],
+                   BOOT_REGISTRATION=str(self.packaged_boot_registration), **extra)
+        return subprocess.run(['sh', '-eu'], input=self.install_stages[plugin], env=env,
+                              capture_output=True, text=True, timeout=15)
 
     def write_legacy(self):
         legacy = self.home() / 'etc'
@@ -152,6 +202,70 @@ exit 0''')
         (legacy / 'jobs.json').write_text('{"old": {"id": "old"}}')
         (legacy / 'jobs/old/pending-run.json').write_text('{"run_id":"before-upgrade"}')
         return legacy
+
+    def test_standard_upgrade_stages_before_editing_live_and_only_backs_up_healthy_versions(self):
+        self.stub('cp', '''case "${TEST_COPY_ERROR:-0}:$4" in
+  1:*/.snapshot-*/home) mkdir "$4"; exit 1 ;;
+esac
+exec /bin/cp "$@"''')
+        for plugin in DEPLOY:
+            with self.subTest(plugin=plugin):
+                home = self.home(plugin)
+                saved = self.backup(plugin) / plugin
+                old = (home / 'INFO').read_bytes()
+                self.assertEqual((saved / 'INFO').read_bytes(), old)
+                package_info = self.root / 'packages' / plugin / 'INFO'
+                upcoming = dict(json.loads(old), version='9.8.7-test')
+                upcoming.pop('abstract')
+                package_info.write_text(json.dumps(upcoming), encoding='utf-8')
+                (home / 'var').rmdir()
+                (home / 'var').write_text('incompatible live layout')
+                registry = self.list_file.read_bytes()
+                invalid = self.install_stage(plugin)
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertEqual((home / 'INFO').read_bytes(), old)
+                self.assertEqual(self.list_file.read_bytes(), registry)
+                (home / 'var').unlink()
+                (home / 'var').mkdir()
+                (home / 'var/state').write_text('operator state')
+                inode = (home / 'var').stat().st_ino
+                failed_copy = self.install_stage(plugin, TEST_COPY_ERROR='1')
+                self.assertNotEqual(failed_copy.returncode, 0)
+                self.assertEqual((home / 'INFO').read_bytes(), old)
+                self.assertEqual((saved / 'INFO').read_bytes(), old)
+                self.assertEqual(self.list_file.read_bytes(), registry)
+                unhealthy = self.install_stage(plugin, TEST_HEALTH_STATUS='22')
+                self.assertNotEqual(unhealthy.returncode, 0)
+                self.assertEqual((saved / 'INFO').read_bytes(), old)
+                out = self.install_stage(plugin)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual((home / 'var').stat().st_ino, inode)
+                self.assertEqual((home / 'var/state').read_text(), 'operator state')
+                entry = json.loads(self.list_file.read_text())[plugin]
+                self.assertEqual(entry['info']['version'], '9.8.7-test')
+                self.assertEqual(entry['info'], json.loads((saved / 'INFO').read_text()))
+                self.assertEqual(json.loads((self.backup(plugin) / 'list-entry.json').read_text())[plugin], entry)
+                self.assertEqual(list(self.backup(plugin).glob('.snapshot-*')), [])
+
+    def test_standard_restore_repairs_incomplete_live_tree_and_preserves_explicit_disable(self):
+        for plugin in DEPLOY:
+            with self.subTest(plugin=plugin):
+                home = self.home(plugin)
+                backend = home / 'src/files/httpd.py'
+                backend.unlink()  # INFO and frontend remain valid.
+                (home / 'var/operator-state').write_text('keep this state')
+                out = self.restore(plugin)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertTrue(backend.is_file())
+                self.assertEqual((home / 'var/operator-state').read_text(), 'keep this state')
+                data = json.loads(self.list_file.read_text())
+                data[plugin]['enable'] = False
+                self.list_file.write_text(json.dumps(data))
+                self.log.write_text('')
+                out = self.restore(plugin)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(self.log.read_text(), '')
+                self.assertEqual(json.loads(self.list_file.read_text()), data)
 
     def test_boot_restore_queues_start_without_waiting_for_its_own_success(self):
         for plugin in DEPLOY:
@@ -172,6 +286,189 @@ exit 0''')
             with self.subTest(plugin=plugin):
                 packaged = (REPO / ('xiaomi-nas-plugin-' + plugin) / 'scripts/control').read_text(encoding='utf-8')
                 self.assertEqual((self.home(plugin) / 'scripts/control').read_text(), self.rewrite(packaged))
+
+    def test_installed_sources_match_the_cold_boot_digest(self):
+        # Independent reference for the firmware procedure reported in issue 10.
+        verifier = '''
+find "$1/src/" -type f | LC_ALL=C sort | while IFS= read -r path; do
+  sha256sum "$path" | cut -d ' ' -f 1
+done | sha256sum
+'''
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                home = self.home(plugin)
+                reported = subprocess.check_output(['sh', '-c', verifier, 'verify', str(home)],
+                                                   text=True, timeout=10).split()[0]
+                info = json.loads((home / 'INFO').read_text(encoding='utf-8'))
+                self.assertEqual(info['abstract'], reported)
+                self.assertEqual((home / 'tmp').stat().st_mode & 0o777, 0o770)
+                self.assertTrue((home / 'etc').is_dir())
+                self.assertTrue((home / 'var').is_dir())
+        self.assertTrue((self.home('motrix') / 'src/ui/patched.js').is_file())
+
+    def test_recovery_preflight_rejects_changed_source_without_rewriting_registration(self):
+        install = runpy.run_path(str(BOOT_REGISTRATION.with_name('install.py')))
+        check = runpy.run_path(str(BOOT_REGISTRATION))['check']
+        plugins = list(self.scripts)
+        entries = {plugin: {'install': True, 'enable': True,
+                            'resource': {'mpk': str(self.home(plugin) / 'INFO')}}
+                   for plugin in plugins}
+        self.list_file.write_text(json.dumps(entries))
+        before_list = self.list_file.read_bytes()
+        home = self.home('motrix')
+        before_info = (home / 'INFO').read_bytes()
+        args = ('1234', plugins, check, self.root / 'home', self.list_file.parent)
+        with patch('pwd.getpwnam', return_value=SimpleNamespace(pw_gid=os.getgid(), pw_uid=os.getuid())):
+            install['check_registrations'](*args)
+            self.assertEqual(before_list, self.list_file.read_bytes())
+            (home / 'src/ui/patched.js').write_bytes(b'changed after deployment')
+            with self.assertRaisesRegex(ValueError, 'motrix: INFO.abstract'):
+                install['check_registrations'](*args)
+        self.assertEqual((home / 'INFO').read_bytes(), before_info)
+        self.assertEqual(self.list_file.read_bytes(), before_list)
+
+    def test_recovery_preflight_rejects_missing_backends_with_matching_digests(self):
+        install = runpy.run_path(str(BOOT_REGISTRATION.with_name('install.py')))
+        boot = runpy.run_path(str(BOOT_REGISTRATION))
+        for plugin, backend in (('dockerctl', 'httpd.py'), ('motrix', 'web_proxy.py')):
+            with self.subTest(plugin=plugin):
+                home = self.home(plugin)
+                (home / 'src/files' / backend).unlink()
+                info_path = home / 'INFO'
+                info = json.loads(info_path.read_text())
+                info['abstract'] = boot['source_abstract'](home / 'src')
+                info_path.write_text(json.dumps(info), encoding='utf-8')
+                entries = {plugin: {'install': True, 'enable': True, 'resource': {'mpk': str(info_path)}}}
+                self.list_file.write_text(json.dumps(entries))
+                with patch('pwd.getpwnam', return_value=SimpleNamespace(pw_gid=os.getgid(), pw_uid=os.getuid())):
+                    with self.assertRaisesRegex(ValueError, re.escape(backend)):
+                        install['check_registrations']('1234', [plugin], boot['check'],
+                                                       self.root / 'home', self.list_file.parent)
+
+    def test_cold_boot_preflight_rejects_a_missing_boot_helper(self):
+        home = self.home('motrix')
+        entry = {'install': True, 'enable': True, 'resource': {'mpk': str(home / 'INFO')}}
+        self.list_file.write_text(json.dumps({'motrix': entry}))
+        install = runpy.run_path(str(BOOT_REGISTRATION.with_name('install.py')))
+        check = runpy.run_path(str(BOOT_REGISTRATION))['check']
+        recovery = runpy.run_path(str(BOOT_REGISTRATION.with_name('reconcile.py')))
+        args = ('1234', ['motrix'], check, self.root / 'home', self.list_file.parent)
+
+        with patch('pwd.getpwnam', return_value=SimpleNamespace(pw_gid=os.getgid(), pw_uid=os.getuid())):
+            install['check_registrations'](*args)
+            (home / 'scripts/plugincenter-boot.sh').unlink()
+            with self.assertRaisesRegex(ValueError, 'plugincenter-boot.sh'):
+                install['check_registrations'](*args)
+
+        nas = recovery['Nas']()
+        with patch.dict(nas.installed_files.__func__.__globals__, {'PLUGIN_HOME_ROOT': self.root / 'home'}):
+            self.assertTrue(nas.installed_files('1234', 'motrix', entry))
+
+    def test_boot_script_install_replaces_the_link_without_opening_its_referent(self):
+        home = self.home('pcbackup')
+        source = self.root / 'packages/pcbackup/scripts'
+        previous = home / 'scripts/previous-helper'
+        previous.write_bytes(b'fixture data')
+        target = home / 'scripts/plugincenter-boot.sh'
+        target.unlink()
+        target.symlink_to(previous.name)
+
+        out = subprocess.run([sys.executable, '-I', '-B', str(BOOT_REGISTRATION), str(home),
+                              'pcbackup', str(os.getgid()), '--scripts-from', str(source)],
+                             capture_output=True, text=True, timeout=5)
+
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_bytes(), BOOT_HELPER.read_bytes())
+        self.assertEqual(previous.read_bytes(), b'fixture data')
+
+    def test_boot_script_install_requires_the_real_scripts_directory(self):
+        home = self.home('pcbackup')
+        scripts = home / 'scripts'
+        previous = scripts.rename(home / 'previous-scripts')
+        fixture = previous / 'plugincenter-boot.sh'
+        fixture.write_bytes(b'fixture data')
+        scripts.symlink_to(previous.name, target_is_directory=True)
+        source = self.root / 'packages/pcbackup/scripts'
+
+        out = subprocess.run([sys.executable, '-I', '-B', str(BOOT_REGISTRATION), str(home),
+                              'pcbackup', str(os.getgid()), '--scripts-from', str(source)],
+                             capture_output=True, text=True, timeout=5)
+
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('scripts', out.stderr)
+        self.assertEqual(fixture.read_bytes(), b'fixture data')
+
+    def test_motrix_proxy_prepares_egress_as_root_before_the_unprivileged_proxy_starts(self):
+        unit = self.root / 'etc/systemd/system/motrix-web-proxy.service'
+        helper = self.backup('motrix') / 'ensure-egress.sh'
+        self.assertEqual(helper.read_bytes(), (REPO / 'xiaomi-nas-plugin-motrix/deploy/ensure-egress.sh').read_bytes())
+        self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o755)
+        self.log.write_text('')
+        out = self.restore('motrix')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        commands = self.log.read_text().splitlines()
+        self.assertIn('--no-block restart motrix-web-proxy.service', commands)
+        self.assertNotIn('restart motrix-web-proxy.service', commands, 'restore waited for the ordered proxy')
+        config = configparser.ConfigParser(interpolation=None)
+        config.read(unit)
+        self.assertEqual(config['Service']['ExecStartPre'], '+/bin/sh ' + str(helper))
+        self.assertEqual(config['Service']['User'], 'u1234')
+        self.assertEqual(config['Service']['TimeoutStartSec'], '45')
+        self.assertTrue({'docker.service', 'motrix-restore.service'} <= set(config['Unit']['After'].split()))
+        self.assertFalse({'Requires', 'BindsTo', 'PartOf'} & set(config['Unit']), 'Docker restarts must not stop the proxy')
+        before = unit.read_bytes()
+        helper.chmod(0o775)
+        self.log.write_text('')
+        out = self.restore('motrix')
+        self.assertNotEqual(out.returncode, 0, 'a helper the plugin user can edit was allowed to run as root')
+        self.assertIn('others cannot write', out.stderr)
+        self.assertNotIn('--no-block restart motrix-web-proxy.service', self.log.read_text().splitlines())
+        self.assertEqual(unit.read_bytes(), before)
+
+    def enable_as_plugin_user(self, plugin, *, plugincenter_action=None):
+        home = self.home(plugin)
+        env = dict(self.env, TEST_PLUGIN_EUID='1234', PLUG_ACTION='enable',
+                   PLUG_SRC_DIR=str(home / 'src'), PLUG_HOME_DIR=str(home), PLUG_USER='u1234')
+        command = ['sh', str(home / 'scripts/control'), 'enable']
+        if plugincenter_action is not None:
+            (self.root / plugincenter_action).write_text(
+                'import subprocess, sys\n'
+                'raise SystemExit(subprocess.call(sys.argv[1:]))\n')
+            command = [sys.executable, '-c',
+                       'import os, sys; os.execv(sys.executable, ["/usr/bin/plugincenter", *sys.argv[1:]])',
+                       plugincenter_action, *command]
+        return subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=5)
+
+    def test_plugincenter_boot_enable_acknowledges_without_starting_root_services(self):
+        self.stub('nohup', 'printf "%s\\n" "nohup $*" >> "$TEST_COMMANDS"; exit 1')
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                self.log.write_text('')
+                out = self.enable_as_plugin_user(plugin, plugincenter_action='boot')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(self.log.read_text(), '')
+
+    def test_manual_enable_as_plugin_user_reaches_the_start_action(self):
+        self.state.mkdir()
+        for plugin, action in (('pcbackup', 'restart'), ('sysmon', 'restart'), ('dockerctl', 'start')):
+            (self.root / 'etc/systemd/system' / f'{plugin}.service').touch()
+            with self.subTest(plugin=plugin):
+                self.log.write_text('')
+                out = self.enable_as_plugin_user(plugin, plugincenter_action='enable')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(self.log.read_text().splitlines(), [f'{action} {plugin}.service'])
+        self.log.write_text('')
+        out = self.enable_as_plugin_user('motrix')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ['docker start motrix-server'])
+
+    def test_manual_enable_reports_denied_service_start(self):
+        (self.root / 'etc/systemd/system/sysmon.service').touch()
+        self.stub('systemctl', 'echo "access denied" >&2; exit 1')
+        out = self.enable_as_plugin_user('sysmon', plugincenter_action='enable')
+        self.assertEqual(out.returncode, 1)
+        self.assertIn('access denied', out.stderr)
 
     def test_first_upgrade_migrates_tasks_and_checkpoints_before_switching_unit(self):
         legacy = self.write_legacy()
@@ -242,7 +539,8 @@ exit 0''')
         out = self.control()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertTrue(self.state.is_dir(), 'persistent state directory missing')
-        self.snapshot()
+        out = self.install_stage('pcbackup', registry=self.root / 'packages/pcbackup/u1234.list')
+        self.assertEqual(out.returncode, 0, out.stderr)
         source = REPO / 'xiaomi-nas-plugin-pcbackup/src/files/httpd.py'
         spec = importlib.util.spec_from_file_location('persistence_backend', source)
         backend = importlib.util.module_from_spec(spec)
@@ -334,11 +632,11 @@ json.load = slow_load
         self.assertTrue((self.root / 'etc/nginx/conf.d/luci/motrix.conf').is_file())
 
     def test_failed_restore_releases_shared_lock_and_is_retryable(self):
-        (self.backup() / 'list-entry.json').write_text('{invalid-json')
+        self.list_file.write_text('{invalid-json')
         self.assertNotEqual(self.restore('pcbackup').returncode, 0)
+        self.list_file.write_text('{"official": {"keep": true}}')
         out = self.restore('sysmon')
         self.assertEqual(out.returncode, 0, out.stderr)
-        (self.backup() / 'list-entry.json').write_text('{"pcbackup":{"retried":true}}')
         out = self.restore('pcbackup')
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(set(json.loads(self.list_file.read_text())), {'official', 'sysmon', 'pcbackup'})

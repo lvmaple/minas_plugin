@@ -1,4 +1,9 @@
 #!/bin/sh
+# Leave confirmed platform boot callbacks to the existing recovery service.
+if [ "${1:-}" = enable ] && [ "$(id -u)" != 0 ]; then
+    boot_context="$(dirname "$0")/plugincenter-boot.sh"
+    if [ -r "$boot_context" ] && /bin/sh "$boot_context" "${PPID:-}"; then exit 0; fi
+fi
 PLUGIN_NAME="sysmon"
 HTTPD="$PLUG_SRC_DIR/files/httpd.py"
 LOGDIR="/tmp/${PLUGIN_NAME}"
@@ -17,8 +22,8 @@ ExecStart=/usr/bin/python3 ${HTTPD}
 Restart=on-failure
 RestartSec=5
 Environment=PLUG_PORT=${PORT}
-StandardOutput=append:${LOGDIR}/server.log
-StandardError=append:${LOGDIR}/server.log
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

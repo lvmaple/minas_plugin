@@ -6,13 +6,27 @@ NAS_IP="${2:?Usage: sh install-web-proxy.sh <NAS_UID> <NAS_IP>}"
 USER_NAME="u${UID_NUM}"
 BACKUP=/data/backup/plugins/motrix
 PROXY="/home/${USER_NAME}/plugin/motrix/src/files/web_proxy.py"
+EGRESS="$BACKUP/ensure-egress.sh"
+TEMPLATE="${MOTRIX_NGINX_TEMPLATE:-$BACKUP/motrix-nginx.conf.tmpl}"
 WS_TICKET_FILE="$BACKUP/ws-ticket"
 CONFIG=/etc/nginx/conf.d/luci/motrix.conf
 UNIT=/etc/systemd/system/motrix-web-proxy.service
 
 test -f "$PROXY"
-test -f "$BACKUP/motrix-nginx.conf.tmpl"
+test -f "$TEMPLATE"
 test -s "$WS_TICKET_FILE"
+# The unit runs the outbound helper as root, so the plugin user must not be able to change it.
+python3 - "$BACKUP" "$EGRESS" <<'PY'
+import os, stat, sys
+
+for path, name, kind in zip(sys.argv[1:], ('directory', 'regular file'), (stat.S_ISDIR, stat.S_ISREG)):
+    try:
+        s = os.lstat(path)
+    except OSError as exc:
+        raise SystemExit(f'{path}: {exc.strerror}')
+    if not kind(s.st_mode) or s.st_uid != os.geteuid() or s.st_mode & 0o022:
+        raise SystemExit(f'{path} must be an administrator-owned {name} that others cannot write')
+PY
 WS_TICKET="$(cat "$WS_TICKET_FILE")"
 case "$WS_TICKET" in *[!0-9a-f]* | '') echo 'Invalid Motrix API ticket' >&2; exit 1;; esac
 if [ "${#WS_TICKET}" -ne 64 ]; then echo 'Invalid Motrix API ticket length' >&2; exit 1; fi
@@ -20,7 +34,7 @@ if [ "${#WS_TICKET}" -ne 64 ]; then echo 'Invalid Motrix API ticket length' >&2;
 cat > "$UNIT" <<EOF
 [Unit]
 Description=Motrix Web UI bridge for Xiaomi NAS plugin
-After=network.target motrix-restore.service
+After=network.target docker.service motrix-restore.service
 
 [Service]
 Type=simple
@@ -28,6 +42,9 @@ User=$USER_NAME
 Group=$USER_NAME
 RuntimeDirectory=motrix-web-proxy
 RuntimeDirectoryMode=0700
+# "+" runs only this step as root: the Motrix container's address gets outbound access.
+ExecStartPre=+/bin/sh $EGRESS
+TimeoutStartSec=45
 ExecStart=/usr/bin/python3 $PROXY --unix-socket /run/motrix-web-proxy/proxy.sock --prefix /plugin/$UID_NUM/motrix/api/$WS_TICKET --public-origin http://$NAS_IP:8080
 Restart=always
 RestartSec=2
@@ -43,7 +60,7 @@ if [ "${MOTRIX_SKIP_SERVICE_START:-0}" != 1 ]; then
 fi
 
 if [ -f "$CONFIG" ]; then cp -p "$CONFIG" "$CONFIG.bak-motrix"; fi
-python3 - "$BACKUP/motrix-nginx.conf.tmpl" "$CONFIG" "$UID_NUM" "$NAS_IP" <<'PY'
+python3 - "$TEMPLATE" "$CONFIG" "$UID_NUM" "$NAS_IP" <<'PY'
 import ipaddress
 import pathlib
 import re

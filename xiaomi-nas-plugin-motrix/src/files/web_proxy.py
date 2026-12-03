@@ -78,7 +78,8 @@ def make_handler(prefix, upstream_host, upstream_port, public_origin, token_file
                 key: value for key, value in self.headers.items()
                 if key.lower() not in HOP_HEADERS and key.lower() not in ("host", "cookie", "authorization")
             }
-            headers["Host"] = f"{upstream_host}:{upstream_port}"
+            # Motrix checks Origin against Host even though the socket is loopback.
+            headers["Host"] = urlsplit(public_origin).netloc
             headers["Accept-Encoding"] = "identity"
             try:
                 operator_token = Path(token_file).read_text(encoding="utf-8").strip()

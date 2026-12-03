@@ -34,7 +34,7 @@ PACKAGE_PARTS = ("INFO", "src", "files", "ui", "scripts", "deploy", "licenses")
 SKIP_PARTS = {"__pycache__", ".git", ".pytest_cache"}
 # 部署包里只对这些后缀做 CRLF 清理；二进制后缀绝不碰（真机事故：tr 碰 PNG 导致图标损坏）
 TEXT_SUFFIXES = (".sh", ".py", ".cgi", ".lua", ".json", ".md", ".txt", ".conf", ".service")
-BARE_TEXT_NAMES = {"INFO", "control"}
+BARE_TEXT_NAMES = {"INFO", "control", "skopeo-container"}
 # NAS 端的部署步骤各有差异；这里只标注非默认入口和额外参数。
 DEPLOY_OVERRIDES = {
     "sysmon": {"script": "deploy/deploy2.sh"},
@@ -70,9 +70,10 @@ class Connection:
     cert_dir: str | None = None   # socat 通道的 mTLS 证书目录
 
 
-def discover_plugins(root=ROOT):
+def discover_plugins(root=ROOT, *, only=None):
     plugins = []
-    for directory in sorted(root.glob(PLUGIN_PREFIX + "*")):
+    directories = sorted(root.glob(PLUGIN_PREFIX + "*")) if only is None else [root / (PLUGIN_PREFIX + only)]
+    for directory in directories:
         info_file = directory / "INFO"
         if not directory.is_dir() or not info_file.is_file():
             continue
@@ -315,31 +316,26 @@ class SocatClient:
         b64 = base64.b64encode(script.encode()).decode()
         host = self.connection.host
         port = self.connection.shell_port
-        if os.name == "nt":
-            wrapper = ["wsl"] if shutil.which("wsl") else None
-            if wrapper is None:
-                raise RuntimeError("Windows 下 socat 通道依赖 WSL 中的 nc")
-            # 单条短命令直接发；长脚本走分块
-            if len(b64) <= 200:
-                feed = (f"printf 'echo {b64} | base64 -d | bash\\nexit\\n' | timeout {timeout} nc {host} {port}")
-            else:
-                chunks = [b64[i:i + 56] for i in range(0, len(b64), 56)]
-                # 输入已统一为 LF；不再用 tr 改写解码后的脚本正文。
-                lines = ["sleep 0.4", "rm -f /tmp/dp.b64"] + [f"echo -n {c} >> /tmp/dp.b64" for c in chunks] + \
-                        [f"base64 -d /tmp/dp.b64 > /tmp/dp.sh; bash /tmp/dp.sh; "
-                         f"rm -f /tmp/dp.b64 /tmp/dp.sh",
-                         "exit"]
-                feed = "printf '" + "\\n".join(lines) + f"' | timeout {timeout} nc {host} {port}"
-            result = subprocess.run(wrapper + ["bash", "-c", feed], text=True,
-                                    encoding="utf-8", errors="replace",
-                                    capture_output=True, timeout=timeout + 30)
-            return self._strip_noise(result.stdout)
-        # POSIX：直接管道
-        chunks = [b64[i:i + 56] for i in range(0, len(b64), 56)]
-        lines = ["rm -f /tmp/dp.b64"] + [f"echo -n {c} >> /tmp/dp.b64" for c in chunks] + \
-                ["base64 -d /tmp/dp.b64 | bash", "exit"]
-        command = "printf '" + "\\n".join(lines) + f"' | timeout {timeout} nc {host} {port}"
-        result = subprocess.run(["bash", "-c", command], text=True,
+        windows = os.name == "nt"
+        if windows and not shutil.which("wsl"):
+            raise RuntimeError("Windows 下 socat 通道依赖 WSL 中的 nc")
+        if windows and len(b64) <= 200:
+            lines = [f"echo {b64} | base64 -d | bash"]
+        else:
+            scratch = f"/tmp/.minas-socat-{uuid.uuid4().hex}"
+            lines = ["sleep 0.4"] if windows else []
+            lines.extend((f"scratch={scratch}", 'mkdir -m 700 "$scratch" || exit 1',
+                          f'trap "rm -rf {scratch}" 0'))
+            # Keep using short fragments for the remote PTY and preserve the decoded text.
+            lines.extend(f'echo -n {b64[i:i + 56]} >> "$scratch/script.b64"' for i in range(0, len(b64), 56))
+            decode = 'base64 -d "$scratch/script.b64"'
+            lines.append(f'{decode} > "$scratch/script.sh" && bash "$scratch/script.sh"' if windows
+                         else f'{decode} | bash')
+        lines.append("exit")
+        command = "printf '" + "\\n".join(lines) + f"\\n' | timeout {timeout} nc {host} {port}"
+        # Pass the wire script directly to Bash so WSL preserves its variables.
+        launcher = ["wsl", "--exec", "bash"] if windows else ["bash"]
+        result = subprocess.run(launcher + ["-c", command], text=True,
                                 encoding="utf-8", errors="replace",
                                 capture_output=True, timeout=timeout + 30)
         return self._strip_noise(result.stdout)
@@ -357,9 +353,10 @@ class SocatClient:
             if "base64 -d" in st or st.startswith("echo ") or st.startswith("<"):
                 continue
             # 分块下发回显
-            if re.fullmatch(r"(echo -n )?[A-Za-z0-9+/=]{8,}( >> /tmp/dp\.b64)?", st):
+            if re.fullmatch(r'(echo -n )?[A-Za-z0-9+/=]{8,}( >> "\$scratch/script\.b64")?', st):
                 continue
-            if st in ("exit", "注销", "logout"):
+            if (st.startswith(("scratch=/tmp/.minas-socat-", 'trap "rm -rf /tmp/.minas-socat-'))
+                    or st in ('mkdir -m 700 "$scratch" || exit 1', "sleep 0.4", "exit", "注销", "logout")):
                 continue
             keep.append(s)
         return "\n".join(keep)
@@ -422,8 +419,13 @@ def make_client(connection):
 
 def package_plugin(plugin, archive):
     archive.parent.mkdir(parents=True, exist_ok=True)
-    included = []
+    included = set()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+        if plugin.plugin_id in {"sysmon", "pcbackup", "dockerctl", "motrix"}:
+            for filename in ("boot_registration.py", "plugincenter-boot.sh"):
+                name = f"deploy/{filename}"
+                output.write(ROOT / "nas-recovery" / filename, name)
+                included.add(name)
         for part in PACKAGE_PARTS:
             path = plugin.directory / part
             if not path.exists():
@@ -436,10 +438,14 @@ def package_plugin(plugin, archive):
                     continue
                 if item.is_symlink():
                     raise ValueError(f"插件包包含符号链接，已拒绝打包：{item}")
+                if plugin.plugin_id == "dockerctl" and item.name.endswith(".bak"):
+                    continue
                 if item.is_file():
                     name = item.relative_to(plugin.directory).as_posix()
+                    if name in included:
+                        continue
                     output.write(item, name)
-                    included.append(name)
+                    included.add(name)
     if "INFO" not in included or plugin.script not in included:
         raise ValueError(f"{plugin.plugin_id} 缺少 INFO 或 {plugin.script}")
     return len(included)
@@ -543,8 +549,10 @@ def _deploy_via_ssh(plugin, connection, client, archive):
 
 def _deploy_via_socat(plugin, connection, client, archive):
     # 上传走 WebDAV（/pool0/data = /home/u<uid>/pool0/data），执行走 root shell
-    staging = f"/pool0/data/.deploy_staging-{plugin.plugin_id}"
-    home_stage = f"/home/u{connection.uid}/pool0/data/.deploy_staging-{plugin.plugin_id}"
+    attempt = uuid.uuid4().hex
+    staging = f"/pool0/data/.deploy_staging-{plugin.plugin_id}-{attempt}"
+    home_stage = f"/home/u{connection.uid}{staging}"
+    completion = f"MINAS_DEPLOY_OK_{attempt}"
     # WebDAV 以 u<uid> 身份写入；米家 UID 与系统 UID 不同，按用户名设置属主。
     client.run_command(
         f"mkdir -p {shlex.quote(home_stage)} && "
@@ -562,18 +570,12 @@ def _deploy_via_socat(plugin, connection, client, archive):
     script = (f"set -eu; mkdir -m 700 {shlex.quote(source)}; "
               f"unzip -q {shlex.quote(home_stage + '/' + plugin.plugin_id + '.zip')} -d {shlex.quote(source)}; "
               f"export PATH=$PATH:/usr/sbin:/sbin; "
-              f"test -f {shlex.quote(entry)}; {install}")
+              f"test -f {shlex.quote(entry)}; {install}; printf '\\n%s\\n' {completion}")
     print(f"==> 在 NAS 执行 {plugin.script}（socat 通道）")
     output = client.run_command(script, timeout=180)
-    # 部署脚本输出较长，只在失败时报给用户
-    if "CLEAN_OK" not in output and "部署完成" not in output and "Motrix ready" not in output \
-            and "sysmon 部署完成" not in output:
-        # 宽松判断：deploy 脚本成功标志各异，落回检查目标产物
-        probe = client.run_command(
-            f"test -f /home/u{connection.uid}/plugin/{plugin.plugin_id}/INFO && echo DEPLOY_OK || echo DEPLOY_FAIL",
-            timeout=20)
-        if "DEPLOY_OK" not in probe:
-            raise RuntimeError(f"{plugin.plugin_id} 部署失败；通道输出：\n{output[-500:]}")
+    # socat does not propagate the remote shell's exit status.
+    if completion not in output.splitlines():
+        raise RuntimeError(f"{plugin.plugin_id} 部署失败，暂存目录为 {home_stage}\n{output[-500:]}")
     print(f"✓ {plugin.name} 部署完成")
     client.run_command(f"rm -rf {shlex.quote(home_stage)}", timeout=20)
 
@@ -598,16 +600,35 @@ def main(argv=None, root=ROOT):
     parser.add_argument("--cert-dir", help="mTLS 客户端证书目录（socat 通道用，默认自动搜索 minasCert）")
     parser.add_argument("--select", help="插件编号或 ID，逗号分隔；也可用 all / none")
     parser.add_argument("--list", action="store_true", help="只列出可部署插件，不连接 NAS")
+    parser.add_argument("--pack-only", type=Path, metavar="ZIP", help="将 --select 指定的单个插件打包，不连接 NAS")
     args = parser.parse_args(argv)
 
     try:
-        plugins = discover_plugins(root)
-        if not plugins:
+        selection = (args.select or "").strip().lower()
+        explicit_id = None
+        if (args.pack_only and not args.list and selection not in ("a", "all", "n", "none")
+                and re.fullmatch(r"[a-z][a-z0-9_-]*", selection)):
+            explicit_id = selection
+        plugins = discover_plugins(root, only=explicit_id)
+        if not plugins and explicit_id is None:
             raise ValueError("未发现带 INFO 和 NAS 部署脚本的插件")
         if args.list:
             print("可部署插件：")
             for number, plugin in enumerate(plugins, 1):
                 print(f"  {number}. {plugin.name} ({plugin.plugin_id}, {plugin.version})")
+            return 0
+        if args.pack_only:
+            selected = parse_selection(args.select or '', plugins)
+            if len(selected) != 1:
+                raise ValueError('--pack-only 需用 --select 指定一个插件')
+            archive = args.pack_only
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.xiaomi-nas-pack-', dir=archive.parent) as temp:
+                staged = Path(temp) / 'package.zip'
+                count = package_plugin(selected[0], staged)
+                fix_text_crlf(staged)
+                staged.replace(archive)
+            print(f'已打包 {count} 个文件：{archive}')
             return 0
         config_path = args.config or root / "deploy-config.json"
         config = read_config(config_path, required=args.config is not None)
