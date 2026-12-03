@@ -25,78 +25,46 @@ BACKUP_DIR="/data/backup/plugins/${PLUGIN}"
 RESTORE_UNIT="/etc/systemd/system/${PLUGIN}-restore.service"
 STAMP="$(date +%F-%H%M%S)"
 PORT="9301"
+BOOT_REGISTRATION="${SRC_ROOT}/deploy/boot_registration.py"
+[ -f "$BOOT_REGISTRATION" ] || BOOT_REGISTRATION="${SRC_ROOT}/../nas-recovery/boot_registration.py"
+[ -f "$BOOT_REGISTRATION" ] || { echo 'Package missing boot_registration.py' >&2; exit 1; }
+BOOT_HELPER="$(dirname "$BOOT_REGISTRATION")/plugincenter-boot.sh"
+[ -f "$BOOT_HELPER" ] || { echo 'Package missing plugincenter-boot.sh' >&2; exit 1; }
 
-echo "==> [1/8] 备份 .list / nginx 配置"
+echo "==> [1/7] 备份 .list / nginx 配置"
 [ -f "$LIST_FILE" ] && cp "$LIST_FILE" "${LIST_FILE}.bak-${STAMP}" && echo "    → ${LIST_FILE}.bak-${STAMP}"
 [ -f "$NGINX_CONF" ] && cp "$NGINX_CONF" "${NGINX_CONF}.bak-${STAMP}" && echo "    → ${NGINX_CONF}.bak-${STAMP}"
 
-echo "==> [2/8] 部署插件目录（真机布局 src/{files,ui}）"
-mkdir -p "${HOME_DIR}/src" "${HOME_DIR}/scripts"
-cp -a "${SRC_ROOT}/INFO" "${HOME_DIR}/INFO"
-# 先删旧目录再拷贝：cp -a 到已存在目录会嵌套成 src/ui/ui，导致更新部署悄悄失败
-rm -rf "${HOME_DIR}/src/files" "${HOME_DIR}/src/ui"
-cp -a "${SRC_ROOT}/files" "${SRC_ROOT}/ui" "${HOME_DIR}/src/"
-chmod +x "${HOME_DIR}/src/files/server.sh" "${HOME_DIR}/src/ui/${PLUGIN}.cgi"
-# Use the packaged lifecycle script so deploy and boot recovery use the same code.
-cp -a "${SRC_ROOT}/scripts/control" "${HOME_DIR}/scripts/control"
-chmod +x "${HOME_DIR}/scripts/control"
-chown -R "${USER_NAME}:${USER_NAME}" "${HOME_DIR}" 2>/dev/null || true
+echo "==> [2/7] 校验恢复快照并发布插件目录和 .list 注册"
+PLUGIN_GID="$(id -g "$USER_NAME")"
+mkdir -p "$BACKUP_DIR"
+PENDING_SNAPSHOT="$(mktemp -d "${BACKUP_DIR}/.snapshot-XXXXXXXX")"
+trap 'rm -rf -- "$PENDING_SNAPSHOT"' 0
+python3 -I -B - "$BOOT_REGISTRATION" "$SRC_ROOT" "$HOME_DIR" "$PENDING_SNAPSHOT" "$LIST_FILE" \
+    "/run/lock/minas-plugin-restore.lock" "$PLUGIN" "$USER_NAME" "$PLUGIN_GID" <<'PYINSTALL'
+from pathlib import Path
+import runpy
+import sys
 
-echo "==> [3/8] www 软链 + 图标"
+module, source, home, pending, registry, lock, plugin, user, gid = sys.argv[1:]
+runpy.run_path(module)['install_standard'](
+    Path(source), Path(home), Path(pending), Path(registry), Path(lock), plugin, user, int(gid))
+PYINSTALL
+
+echo "==> [3/7] www 软链 + 图标"
 mkdir -p "$WWW_DIR" "/data/plugin/www/icon"
 ln -sfn "${HOME_DIR}/src/ui" "${WWW_DIR}/${PLUGIN}"
 cp "${HOME_DIR}/src/ui/icon.png" "$ICON_DST"
 chown "${USER_NAME}:${USER_NAME}" "$ICON_DST" 2>/dev/null || true
 
-echo "==> [4/8] 注册 .list 条目"
-python3 - "$LIST_FILE" "$PLUGIN" "$UID_NUM" "$PORT" "${BACKUP_DIR}" <<'PY'
-import json, time, sys, os
-path, plugin, uid, port, backup_dir = sys.argv[1:6]
-home = f"/home/u{uid}/plugin/{plugin}"
-desc = "查看 NAS CPU、内存、磁盘、温度、风扇与 Docker 容器状态"
-data = {}
-if os.path.isfile(path):
-    with open(path) as f:
-        data = json.load(f)
-entry = {
-    "resource": {"mpk": f"{home}/INFO", "icon": f"/icon/{plugin}.icon", "preview": []},
-    "status": "running", "install": True, "upgrade": False, "enable": True,
-    "changetime": int(time.time()), "icon": f"/icon/{plugin}.icon", "progress": "100",
-    "frontend": {
-        "title": "系统状态", "desc": desc,
-        "icon": f"/{plugin}.icon", "type": "url", "dev_type": [1, 2, 3, 4],
-        "url": [
-            {"dev_type": [1], "url": "/index.html#/"},
-            {"dev_type": [2, 3, 4], "url": "/index.html#/"}
-        ],
-        "sortid": 30, "widget": []
-    },
-    "info": {
-        "plugin": plugin, "name": "系统状态", "id": 98, "version": "1.0.1",
-        "tags": ["tool"], "timestamp": int(time.time()),
-        "desc": desc, "developer": "YourName", "publisher": "minas",
-        "changelog": "1.0.1 重新部署：补 ui/config、桌面端 apiUrl 适配、重启自愈",
-        "system": False, "size": 20000,
-        "port": port, "type": "standard", "forceupgrade": False, "ext": {}
-    }
-}
-data[plugin] = entry
-with open(path, "w") as f:
-    json.dump(data, f, ensure_ascii=False, indent=1)
-print(f"    已写入 {path}[{plugin}]，当前插件 keys: {list(data.keys())}")
-os.makedirs(backup_dir, exist_ok=True)
-with open(os.path.join(backup_dir, "list-entry.json"), "w") as f:
-    json.dump({plugin: entry}, f, ensure_ascii=False, indent=1)
-PY
-
-echo "==> [5/8] 启动服务（systemd）"
+echo "==> [4/7] 启动服务（systemd）"
 PLUG_SRC_DIR="${HOME_DIR}/src" PLUG_HOME_DIR="${HOME_DIR}" PLUG_USER="${USER_NAME}" \
   PLUG_PORT_ALLOC="${PORT}" sh "${HOME_DIR}/scripts/control" postinstall
 sleep 2
-curl -s --max-time 3 "http://127.0.0.1:${PORT}/api/health" || { echo "    ⚠️ 后端未响应，查看 /tmp/${PLUGIN}/server.log"; exit 1; }
+curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" || { echo "    ⚠️ 后端未响应，查看 journalctl -u ${PLUGIN}.service"; exit 1; }
 echo ""
 
-echo "==> [6/8] 注入 Nginx 反代规则（UID 已参数化，修复旧脚本硬编码）"
+echo "==> [5/7] 注入 Nginx 反代规则（UID 已参数化，修复旧脚本硬编码）"
 if [ -f "$NGINX_CONF" ]; then
   if ! grep -q "sysmon/api/" "$NGINX_CONF"; then
     python3 - "$NGINX_CONF" "$UID_NUM" "$PORT" <<'PY'
@@ -136,7 +104,7 @@ PY
   fi
 fi
 
-echo "==> [7/8] 重启持久化三层保险"
+echo "==> [6/7] 重启持久化三层保险"
 echo "  ① 注册端口到 /etc/config/plugin ports 表"
 python3 - "$UID_NUM" "$PORT" <<'PY'
 import json, sys
@@ -152,16 +120,21 @@ for p in ["/etc/config/plugin", "/data/etc/upper/config/plugin"]:
     print(f"    已注册 sysmon → {p}")
 PY
 
-echo "  ② 源码备份到 ${BACKUP_DIR}（/data 分区重启不丢）"
-mkdir -p "${BACKUP_DIR}"
-rm -rf "${BACKUP_DIR}/${PLUGIN}"
-cp -a "${HOME_DIR}" "${BACKUP_DIR}/${PLUGIN}"
+echo "  ② 发布已通过健康检查的恢复快照"
+python3 -I -B - "$BOOT_REGISTRATION" "$HOME_DIR" "$PENDING_SNAPSHOT" "$LIST_FILE" \
+    "/run/lock/minas-plugin-restore.lock" "$PLUGIN" <<'PYPUBLISH'
+from pathlib import Path
+import runpy
+import sys
 
+module, home, pending, registry, lock, plugin = sys.argv[1:]
+runpy.run_path(module)['publish_standard'](Path(home), Path(pending), Path(registry), Path(lock), plugin)
+PYPUBLISH
 echo "  ③ 安装开机自愈服务 ${PLUGIN}-restore.service"
-cat > "${BACKUP_DIR}/restore.sh" <<'RST'
+cat > "$PENDING_SNAPSHOT/restore.sh" <<'RST'
 #!/bin/sh
 set -e
-# All plugins share .list and nginx configuration. Serialize only boot recovery.
+# Use the same lock as deployment and the other boot restores.
 if [ "${MINAS_PLUGIN_RESTORE_LOCKED:-0}" != 1 ]; then
     exec python3 - "$0" "$@" <<'PYLOCK'
 import fcntl, os, subprocess, sys
@@ -183,36 +156,23 @@ WWW_DIR=/data/plugin/www/${USER_NAME}
 LIST_FILE=/data/plugin/${USER_NAME}.list
 NGINX_CONF=/etc/nginx/conf.d/luci/plugincenter.conf
 BACKUP_DIR=/data/backup/plugins/${PLUGIN}
-SRC=${BACKUP_DIR}/${PLUGIN}
+# Restore the files and their registration together; skip explicitly disabled plugins.
+active="$(python3 -I -B - "${BACKUP_DIR}/boot_registration.py" "$HOME_DIR" "$BACKUP_DIR" "$LIST_FILE" "$PLUGIN" <<'PYRESTORE'
+from pathlib import Path
+import runpy
+import sys
 
-if [ ! -f "${HOME_DIR}/INFO" ] && [ -f "${SRC}/INFO" ]; then
-    mkdir -p /home/${USER_NAME}/plugin
-    cp -a "${SRC}" "${HOME_DIR}"
-    chmod +x "${HOME_DIR}/scripts/control" "${HOME_DIR}/src/files/server.sh" "${HOME_DIR}/src/ui/${PLUGIN}.cgi"
-    chown -R "${USER_NAME}:${USER_NAME}" "${HOME_DIR}" 2>/dev/null || true
-    echo "restore: 插件目录已恢复"
-fi
+module, home, backup, registry, plugin = sys.argv[1:]
+restored = runpy.run_path(module)['restore_standard'](Path(home), Path(backup), Path(registry), plugin)
+print('yes' if restored else 'no')
+PYRESTORE
+)"
+[ "$active" = yes ] || exit 0
 
 mkdir -p "${WWW_DIR}" /data/plugin/www/icon
 ln -sfn "${HOME_DIR}/src/ui" "${WWW_DIR}/${PLUGIN}"
 cp "${HOME_DIR}/src/ui/icon.png" "/data/plugin/www/icon/${PLUGIN}.icon" 2>/dev/null || true
 chown "${USER_NAME}:${USER_NAME}" "/data/plugin/www/icon/${PLUGIN}.icon" 2>/dev/null || true
-
-if [ -f "${BACKUP_DIR}/list-entry.json" ]; then
-    python3 - "${LIST_FILE}" "${BACKUP_DIR}/list-entry.json" <<'PY2'
-import json, sys, os
-list_path, entry_path = sys.argv[1], sys.argv[2]
-entry = json.load(open(entry_path))
-data = {}
-if os.path.isfile(list_path):
-    with open(list_path) as f:
-        data = json.load(f)
-data.update(entry)
-with open(list_path, "w") as f:
-    json.dump(data, f, ensure_ascii=False, indent=1)
-print("restore: .list 已合并")
-PY2
-fi
 
 if [ -f "${HOME_DIR}/scripts/control" ]; then
     PLUG_SKIP_SERVICE_START=1 PLUG_SRC_DIR="${HOME_DIR}/src" PLUG_HOME_DIR="${HOME_DIR}" PLUG_USER="${USER_NAME}" \
@@ -257,8 +217,9 @@ fi
 systemctl --no-block start "${PLUGIN}.service"
 exit 0
 RST
-sed -i "s/^UID_N=__NAS_UID__$/UID_N=${UID_NUM}/" "${BACKUP_DIR}/restore.sh"
-chmod +x "${BACKUP_DIR}/restore.sh"
+sed -i "s/^UID_N=__NAS_UID__$/UID_N=${UID_NUM}/" "$PENDING_SNAPSHOT/restore.sh"
+chmod +x "$PENDING_SNAPSHOT/restore.sh"
+mv -f "$PENDING_SNAPSHOT/restore.sh" "${BACKUP_DIR}/restore.sh"
 cat > "$RESTORE_UNIT" <<UNIT
 [Unit]
 Description=${PLUGIN} plugin restore on boot
@@ -278,7 +239,7 @@ systemctl daemon-reload
 systemctl enable "${PLUGIN}-restore.service"
 echo "    已启用（开机若插件目录被清会自动恢复）"
 
-echo "==> [8/8] 验收"
+echo "==> [7/7] 验收"
 systemctl is-active "${PLUGIN}.service" || true
 systemctl is-enabled "${PLUGIN}-restore.service" || true
 test -x "${HOME_DIR}/src/ui/${PLUGIN}.cgi" && echo "    cgi OK"

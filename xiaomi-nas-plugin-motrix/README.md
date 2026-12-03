@@ -10,13 +10,15 @@
 
 持久数据：`/data/motrix-server/data`。默认下载目录为 `/nas/pool0/u<UID>/data/motrix-downloads`；添加任务或在通用设置中使用 Motrix 自带的服务器文件夹选择器，可改为 `/nas/pool0/u<UID>/data` 内的其他目录。容器仅挂载并允许这个用户的 `data` 目录，Motrix 会拒绝越界路径和符号链接逃逸。插件界面使用小米橙白配色。
 
-本插件使用平台的手动注册方法。`motrix-restore.service` 会在 NAS 重启后恢复插件目录、图标、列表条目、Web 代理配置及仅针对 Motrix 容器当前桥接地址的出站转换规则；`motrix-web-proxy.service` 通过仅 NAS 本地 root 可访问的 Unix socket 转发接口。容器本身由 Docker 的 `unless-stopped` 策略重启。
+本插件使用平台的手动注册方法。`motrix-restore.service` 会在 NAS 重启后恢复插件目录、图标、列表条目和 Web 代理配置，再异步排入代理重启，让已运行的代理也刷新出站规则。`motrix-web-proxy.service` 通过仅 NAS 本地 root 可访问的 Unix socket 转发接口。容器本身由 Docker 的 `unless-stopped` 策略重启。
 
-四个插件的开机恢复脚本共用恢复锁，串行更新插件列表和代理配置，避免多插件同时恢复时互相覆盖。该锁仅用于恢复，不参与下载或上传。
+四个插件的开机恢复脚本共用恢复锁，串行更新插件列表和代理配置。Motrix 部署用这把锁先发布完整快照，再切换程序文件，原有运行目录留在原处。开机恢复按实际使用的插件文件更新注册版本和前端配置。
+
+这台 NAS 的 Docker 默认网桥没有出站伪装规则，下载需要为 `motrix-server` 当前地址单独设置 `MOTRIX_EGRESS` 链。该步骤属于代理服务本身：`motrix-web-proxy.service` 启动前，由 root 预启动命令运行 `/data/backup/plugins/motrix/ensure-egress.sh`（代理进程仍以插件用户运行）。因此无论代理由旧恢复服务还是[挂盘后启动协调](../nas-recovery/README.md)拉起，规则都会随之刷新。预启动最多等待容器约 30 秒，只读取容器当前的网络模式和默认网桥 IPv4，仅对该地址、离开 `docker0` 的流量生效，重复执行不叠加规则。容器未运行、使用其他网络、地址无效或 `iptables` 失败时代理不会启动（systemd 按 `Restart=always` 重试），也不会去启动容器。已安装的 Motrix 必须完整重新部署才会获得这一步，只更新协调器不够。辅助脚本及其目录必须由 root 拥有且不允许插件用户写入，否则安装器拒绝生成服务单元；单元的 `ExecStartPre=+` 需要 systemd 231 及以上。Docker 重启后若容器地址变化，需要重启 `motrix-web-proxy.service` 更新规则。
 
 资源补丁先在内存中转换并核对完整结果，通过后才写入。已经打过补丁或缺失上游资源的目录会明确报错，保留输入文件；请先覆盖原始资源再运行补丁。正常部署脚本会完成这次覆盖，可以重跑，也允许更新插件路径和接口凭据。
 
-开机恢复优先使用明确传入的 NAS 地址，其次从默认路由和本机 IPv4 地址获取；仍无法获取时会明确失败，恢复服务每 5 秒重试，避免网络尚未就绪时静默跳过 Web 代理。
+开机恢复优先使用明确传入的 NAS 地址，其次从默认路由和本机 IPv4 地址获取。地址获取失败或容器启动失败时，恢复服务每 5 秒重试。
 
 ## 本地回归
 
@@ -30,3 +32,5 @@ python -X utf8 -m unittest discover -s tests -p test_deploy_plugins.py -v
 资源补丁测试只操作上游资源的临时副本。恢复脚本测试使用隔离目录与命令替身，需在 Linux 或 WSL 运行；Windows 会跳过这些 Shell 用例。真实 TLS 用例使用 OpenSSL 生成临时测试证书，仅连接本机临时服务，不读取 NAS 凭据或访问 NAS；缺少 OpenSSL 时仍保留不依赖外部程序的 TLS 回归测试。
 
 2026-10-26：第 1、8、11 项修复的相关回归共 28 项，已在 Linux/WSL 隔离环境通过，涵盖资源校验失败与部署重跑、真实双向 TLS、地址兜底及恢复失败重试。此次验证未部署到 NAS，也未进行真机开机恢复测试。
+
+出站规则回归执行真实的辅助脚本，Docker 和 `iptables` 使用本地替身，不修改本机或 NAS 的防火墙。尚未做实机冷启动后的下载验证，应确认小型测试下载确实产生数据，而不只是健康接口返回 200。

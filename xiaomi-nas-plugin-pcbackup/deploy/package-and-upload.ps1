@@ -16,9 +16,8 @@ $WorkDir = Split-Path -Parent $PluginDir                       # 工程根目录
 $Zip = Join-Path $WorkDir "pcbackup-plugin.zip"
 
 Write-Host "==> 打包 $PluginDir" -ForegroundColor Cyan
-if (Test-Path $Zip) { Remove-Item $Zip -Force }
-Compress-Archive -Path "$PluginDir\INFO", "$PluginDir\src", "$PluginDir\scripts", "$PluginDir\deploy" -DestinationPath $Zip -Force
-if (-not (Test-Path $Zip)) { throw "打包失败" }
+python (Join-Path $WorkDir "deploy-plugins.py") --select pcbackup --pack-only $Zip
+if ($LASTEXITCODE -ne 0) { throw "打包失败" }
 Write-Host "    已生成 $Zip ($([math]::Round((Get-Item $Zip).Length/1KB,1)) KB)"
 
 if ($OnlyPack) {

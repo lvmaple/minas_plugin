@@ -16,8 +16,8 @@ $WorkDir = Split-Path -Parent $PluginDir                  # 工程根目录
 $Zip = Join-Path $WorkDir "sysmon-plugin.zip"
 
 Write-Host "==> 打包 $PluginDir" -ForegroundColor Cyan
-if (Test-Path $Zip) { Remove-Item $Zip -Force }
-Compress-Archive -Path $PluginDir -DestinationPath $Zip -Force
+python (Join-Path $WorkDir "deploy-plugins.py") --select sysmon --pack-only $Zip
+if ($LASTEXITCODE -ne 0) { throw "打包失败" }
 Write-Host "    已生成 $Zip ($([math]::Round((Get-Item $Zip).Length/1KB,1)) KB)"
 
 if ($OnlyPack) {
@@ -30,7 +30,8 @@ scp $Zip "${User}@${NasIp}:/tmp/"
 if ($LASTEXITCODE -ne 0) { throw "scp 上传失败" }
 
 Write-Host "==> SSH 解压并部署（UID=$Uid）" -ForegroundColor Cyan
-ssh "${User}@${NasIp}" "rm -rf /tmp/xiaomi-nas-plugin-sysmon && unzip -o /tmp/sysmon-plugin.zip -d /tmp/ && sh /tmp/xiaomi-nas-plugin-sysmon/deploy/deploy.sh $Uid"
+ssh "${User}@${NasIp}" "rm -rf /tmp/xiaomi-nas-plugin-sysmon && mkdir -p /tmp/xiaomi-nas-plugin-sysmon && unzip -o /tmp/sysmon-plugin.zip -d /tmp/xiaomi-nas-plugin-sysmon/ && sh /tmp/xiaomi-nas-plugin-sysmon/deploy/deploy2.sh $Uid"
+if ($LASTEXITCODE -ne 0) { throw "部署失败" }
 
 Write-Host ""
 Write-Host "==> 完成。请杀掉米家 App 重进，在应用市场打开「系统状态」。" -ForegroundColor Green

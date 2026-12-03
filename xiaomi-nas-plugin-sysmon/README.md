@@ -53,6 +53,8 @@ API 端点（经 Nginx / plugin.cgi 转发）：
 
 ## 手动部署步骤
 
+`deploy/deploy2.sh`（统一部署工具与 PowerShell 使用的入口）准备原厂冷启动完整性校验所需的目录及 `INFO.abstract`。下方 `pluginsrc` 旧布局只保留为手动部署参考，不适用于[挂盘后启动协调](../nas-recovery/README.md)。
+
 `deploy/deploy2.sh` 的开机恢复先生成服务配置，再异步排入业务服务启动，避免启动顺序互相等待。恢复过程与其他插件共用锁，防止同时覆盖插件列表和 Nginx 配置；日常监控不获取该锁。
 
 > 在小米 NAS 上以 **root** 执行。所有路径中的 `<uid>` 替换为实际数字 UID（**无 u 前缀**）。
@@ -166,10 +168,10 @@ curl -k https://NAS:443/plugin/${UID_NUM}/sysmon/api/info
 ## 一键部署
 
 ```bash
-sh deploy/deploy.sh <NAS_UID>
+sh deploy/deploy2.sh <NAS_UID>
 ```
 
-脚本会自动完成：复制源码 → INFO 同步 → www 软链/图标 → .list 合并（自动备份）→ systemd 启动 → Nginx 注入（自动备份）→ 验收输出。
+脚本会自动完成：复制源码到标准 `src/` 布局 → 准备开机完整性校验 → www 软链/图标 → .list 合并（自动备份）→ systemd 启动 → Nginx 注入 → 安装恢复快照并验收。需要旧 `pluginsrc` 布局时，仍可显式运行 `deploy/deploy.sh`，但不能纳入冷启动协调。
 
 ## 常见坑对照
 

@@ -1,4 +1,9 @@
 #!/bin/sh
+# Leave confirmed platform boot callbacks to the existing recovery service.
+if [ "${1:-}" = enable ] && [ "$(id -u)" != 0 ]; then
+    boot_context="$(dirname "$0")/plugincenter-boot.sh"
+    if [ -r "$boot_context" ] && /bin/sh "$boot_context" "${PPID:-}"; then exit 0; fi
+fi
 # pcbackup 生命周期钩子（真机 action 名：preinstall/postinstall/enable/disable/status/...）
 PLUGIN_NAME="pcbackup"
 HTTPD="$PLUG_SRC_DIR/files/httpd.py"
@@ -30,8 +35,8 @@ RestartSec=5
 Environment=PLUG_PORT=${PORT}
 Environment=PCBACKUP_DATA=${DATA_DIR}
 Environment=PLUG_USER=${PLUG_USER}
-StandardOutput=append:${LOGDIR}/server.log
-StandardError=append:${LOGDIR}/server.log
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

@@ -30,3 +30,15 @@ xiaomi-nas-plugin-pcbackup/tools/dev_data*/
 # 本地浏览器自动化临时目录
 /.playwright-cli/
 /.playwright-tmp/
+
+# 本地诊断、固件及调查资料（不入库）
+/.mimocode/
+/NAS-固件1.0.9.462恢复调查.md
+/小米智能存储定时任务命令注入.docx
+/小米智能存储定时任务命令注入.pdf
+
+# 独立仓库的本地检出，不作为主仓库目录提交
+/xiaomi-minas-tool-root/
+/xiaomi-storage-minas-tool/
+
+/wechat-notify/

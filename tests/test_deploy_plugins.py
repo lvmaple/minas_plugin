@@ -39,10 +39,120 @@ class DeployPluginsTests(unittest.TestCase):
                     names = packed.namelist()
                 self.assertIn("INFO", names)
                 self.assertIn(plugin.script, names)
+                self.assertEqual(names.count('deploy/boot_registration.py'), 1)
+                self.assertEqual(names.count('deploy/plugincenter-boot.sh'), 1)
                 self.assertTrue(all("\\" not in name and not name.startswith("/")
                                     for name in names))
                 self.assertFalse(any("__pycache__" in name or name.endswith(".pyc")
                                      for name in names))
+
+    def test_pack_only_does_not_read_connection_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'sysmon.zip'
+            with patch.object(deploy, 'read_config', side_effect=AssertionError('pack-only must be offline')):
+                self.assertEqual(deploy.main(['--select', 'sysmon', '--pack-only', str(archive)]), 0)
+            with zipfile.ZipFile(archive) as packed:
+                self.assertIn('deploy/boot_registration.py', packed.namelist())
+                self.assertIn('deploy/deploy2.sh', packed.namelist())
+
+    def test_pack_only_explicit_id_ignores_invalid_sibling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            selected = root / 'xiaomi-nas-plugin-sysmon'
+            (selected / 'deploy').mkdir(parents=True)
+            (selected / 'INFO').write_text('{"plugin": "sysmon"}', encoding='utf-8')
+            (selected / 'deploy/deploy2.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+            sibling = root / 'xiaomi-nas-plugin-dockerctl'
+            sibling.mkdir()
+            (sibling / 'INFO').write_text('{incomplete', encoding='utf-8')
+            archive = root / 'sysmon.zip'
+            args = ['--pack-only', str(archive), '--select']
+
+            self.assertEqual(deploy.main(args + ['sysmon'], root=root), 0)
+            self.assertEqual(deploy.main(args + ['1'], root=root), 1)
+            (sibling / 'INFO').write_text('{"plugin": "dockerctl"}', encoding='utf-8')
+            (sibling / 'deploy').mkdir()
+            (sibling / 'deploy/deploy.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+            self.assertEqual(deploy.main(args + ['1'], root=root), 0)
+            with zipfile.ZipFile(archive) as packed:
+                self.assertEqual(json.loads(packed.read('INFO'))['plugin'], 'dockerctl')
+
+    def test_pack_only_keeps_one_canonical_copy_of_each_bootstrap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            selected = root / 'xiaomi-nas-plugin-sysmon'
+            (selected / 'deploy').mkdir(parents=True)
+            (selected / 'INFO').write_text('{"plugin": "sysmon"}', encoding='utf-8')
+            (selected / 'deploy/deploy2.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+            filenames = ('boot_registration.py', 'plugincenter-boot.sh')
+            for name in filenames:
+                (selected / 'deploy' / name).write_text('# stale local bootstrap\n', encoding='utf-8')
+            archive = root / 'sysmon.zip'
+
+            self.assertEqual(deploy.main(['--select', 'sysmon', '--pack-only', str(archive)], root=root), 0)
+            with zipfile.ZipFile(archive) as packed:
+                for name in filenames:
+                    member = f'deploy/{name}'
+                    canonical = (deploy.ROOT / 'nas-recovery' / name).read_bytes().replace(b'\r\n', b'\n')
+                    self.assertEqual(packed.namelist().count(member), 1, member)
+                    self.assertEqual(packed.read(member), canonical)
+
+    def test_pack_only_preserves_dockerctl_backup_exclusion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for plugin_id, expected_backups in (('dockerctl', []), ('motrix', ['deploy/deploy.sh.bak'])):
+                with self.subTest(plugin=plugin_id):
+                    plugin = root / f'xiaomi-nas-plugin-{plugin_id}'
+                    (plugin / 'deploy').mkdir(parents=True)
+                    (plugin / 'INFO').write_text(json.dumps({'plugin': plugin_id}), encoding='utf-8')
+                    (plugin / 'deploy/deploy.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+                    (plugin / 'deploy/deploy.sh.bak').write_text('local backup\n', encoding='utf-8')
+                    archive = root / f'{plugin_id}.zip'
+
+                    args = ['--select', plugin_id, '--pack-only', str(archive)]
+                    self.assertEqual(deploy.main(args, root=root), 0)
+                    with zipfile.ZipFile(archive) as packed:
+                        names = packed.namelist()
+                    self.assertIn('deploy/deploy.sh', names)
+                    self.assertEqual([name for name in names if name.endswith('.bak')], expected_backups)
+
+    def test_dockerctl_pack_only_normalizes_skopeo_container(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            plugin = root / 'xiaomi-nas-plugin-dockerctl'
+            (plugin / 'deploy').mkdir(parents=True)
+            (plugin / 'scripts').mkdir()
+            (plugin / 'INFO').write_text('{"plugin": "dockerctl"}', encoding='utf-8')
+            (plugin / 'deploy/deploy.sh').write_bytes(b'#!/bin/sh\n')
+            helper = plugin / 'scripts/skopeo-container'
+            script = b'#!/bin/sh\nexec docker "$@"\n'
+            helper.write_bytes(script.replace(b'\n', b'\r\n'))
+            archive = root / 'dockerctl.zip'
+
+            self.assertEqual(deploy.main(['--select', 'dockerctl', '--pack-only', str(archive)], root=root), 0)
+            with zipfile.ZipFile(archive) as packed:
+                self.assertEqual(packed.read('scripts/skopeo-container'), script)
+
+    def test_pack_only_preserves_unrelated_sibling_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'sysmon.zip'
+            sibling = archive.with_suffix('.fixed.zip')
+            sibling.write_bytes(b'independent archive')
+
+            self.assertEqual(deploy.main(['--select', 'sysmon', '--pack-only', str(archive)]), 0)
+
+            self.assertTrue(sibling.exists())
+            self.assertEqual(sibling.read_bytes(), b'independent archive')
+
+    def test_failed_pack_only_preserves_previous_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'sysmon.zip'
+            archive.write_bytes(b'previous archive')
+
+            with patch.object(deploy, 'fix_text_crlf', side_effect=OSError('write failed')):
+                self.assertEqual(deploy.main(['--select', 'sysmon', '--pack-only', str(archive)]), 1)
+
+            self.assertEqual(archive.read_bytes(), b'previous archive')
 
     def test_menu_accepts_none_all_and_multiple_plugins(self):
         plugins = deploy.discover_plugins()
