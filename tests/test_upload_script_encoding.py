@@ -13,6 +13,7 @@ class UploadScriptEncodingTests(unittest.TestCase):
         scripts = sorted(path for path in ROOT.glob("xiaomi-nas-plugin-*/deploy/*.ps1")
                          if any(byte > 0x7F for byte in path.read_bytes()))
         self.assertTrue(scripts, "no upload script with non-ASCII text was found")
+        scripts.append(ROOT / "deploy-plugin-common.ps1")
         for script in scripts:
             with self.subTest(script=script.relative_to(ROOT).as_posix()):
                 data = script.read_bytes()

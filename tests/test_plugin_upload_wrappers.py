@@ -22,10 +22,22 @@ import sys
 
 with Path(__file__).with_name('calls.jsonl').open('a', encoding='utf-8') as log:
     print(json.dumps(sys.argv[1:]), file=log)
+if os.environ['TEST_LOG'] == '1':
+    print('plugin output', flush=True)
+    print('cleanup warning', file=sys.stderr)
 sys.exit(int(os.environ['TEST_DEPLOY_EXIT']))
 """
 PARENT = """
-try { & $env:TEST_WRAPPER }
+$ErrorActionPreference = "Stop"
+try {
+    if ($env:TEST_LOG -eq "1") {
+        $log = & $env:TEST_WRAPPER 2>&1
+        $log | Out-String
+        "continued $LASTEXITCODE"
+    } else {
+        & $env:TEST_WRAPPER
+    }
+}
 catch { "caught $LASTEXITCODE"; exit $LASTEXITCODE }
 exit 0
 """
@@ -34,7 +46,7 @@ exit 0
 @unittest.skipUnless(SHELLS, "PowerShell is required to exercise the deployment wrappers")
 class PluginUploadWrapperTests(unittest.TestCase):
     def run_wrapper(self, shell, plugin, arguments, expected_options, exit_code=0,
-                    *, via_parent=False, interpreters=("python", "python3")):
+                    *, via_parent=False, capture_log=False, interpreters=("python", "python3")):
         with tempfile.TemporaryDirectory(prefix="plugin 测试 & ") as temp:
             root = Path(temp)
             plugin_dir = root / ("xiaomi-nas-plugin-" + plugin)
@@ -42,6 +54,7 @@ class PluginUploadWrapperTests(unittest.TestCase):
             wrapper = root / relative
             wrapper.parent.mkdir(parents=True)
             shutil.copyfile(ROOT / relative, wrapper)
+            shutil.copyfile(ROOT / "deploy-plugin-common.ps1", root / "deploy-plugin-common.ps1")
             (root / "deploy-plugins.py").write_text(STUB, encoding="utf-8")
 
             # Use an unrelated working directory and keep SSH, SCP and WSL off PATH.
@@ -60,7 +73,7 @@ class PluginUploadWrapperTests(unittest.TestCase):
             workdir.mkdir()
             command = ["-Command", PARENT] if via_parent else ["-File", str(wrapper), *arguments]
             env = dict(os.environ, PATH=os.pathsep.join(paths), TEST_DEPLOY_EXIT=str(exit_code),
-                       TEST_PYTHON=sys.executable, TEST_WRAPPER=str(wrapper))
+                       TEST_PYTHON=sys.executable, TEST_WRAPPER=str(wrapper), TEST_LOG=str(int(capture_log)))
             result = subprocess.run(
                 [shell, *options, *command], cwd=workdir, env=env, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, exit_code, result)
@@ -68,7 +81,11 @@ class PluginUploadWrapperTests(unittest.TestCase):
                 self.assertIn(b"python3", result.stderr)
                 self.assertFalse((root / "calls.jsonl").exists())
                 return
-            if via_parent:
+            if via_parent and not exit_code:
+                self.assertIn(b"plugin output", result.stdout)
+                self.assertIn(b"cleanup warning", result.stdout)
+                self.assertIn(b"continued 0", result.stdout)
+            elif via_parent:
                 self.assertEqual(result.stdout.strip(), f"caught {exit_code}".encode())
             elif exit_code:
                 self.assertEqual(result.stdout.strip(), b"", "wrapper announced success after failure")
@@ -107,6 +124,12 @@ class PluginUploadWrapperTests(unittest.TestCase):
             for plugin in PLUGINS:
                 with self.subTest(shell=shell, plugin=plugin):
                     self.run_wrapper(shell, plugin, [], [], exit_code=17, via_parent=True)
+
+    def test_capturing_logs_keeps_warnings_and_propagates_only_real_failures(self):
+        for shell in SHELLS:
+            for code in (0, 17):
+                with self.subTest(shell=shell, exit_code=code):
+                    self.run_wrapper(shell, "sysmon", [], [], exit_code=code, via_parent=True, capture_log=True)
 
     def test_explicit_settings_and_deployment_failure_reach_the_caller(self):
         for shell in SHELLS:

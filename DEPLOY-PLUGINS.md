@@ -2,7 +2,9 @@
 
 在仓库根目录运行 `python -X utf8 deploy-plugins.py`。工具读取配置并检查连接，随后列出可部署的插件。可以输入编号或插件 ID，多个选项用逗号分隔。输入 `a` 部署全部，输入 `0` 退出。
 
-四个插件的 `deploy/package-and-upload.ps1` 复用这个入口，自动选中各自的插件。两种入口都需要 Python 3.10 或更新版本。PowerShell 优先使用 `python`，找不到时使用 `python3`，执行失败不会换解释器重试。用 `-File` 独立运行时保留 Python 的退出码，父脚本用 `&` 调用时可用 `try/catch` 捕获失败。Linux 和 macOS 若只提供 `python3`，请用它代替下方 Python 命令中的 `python`。
+四个插件的 `deploy/package-and-upload.ps1` 都会自动选中各自的插件。使用这些脚本时，请保留仓库根目录的 `deploy-plugin-common.ps1` 和 `deploy-plugins.py`。两种入口都需要 Python 3.10 或更新版本。PowerShell 优先使用 `python`，找不到时使用 `python3`，执行失败不会换解释器重试。Linux 和 macOS 若只提供 `python3`，请用它代替下方 Python 命令中的 `python`。
+
+PowerShell 用 `-File` 独立运行时保留 Python 的退出码，父脚本用 `&` 调用时可用 `try/catch` 捕获失败。用 `2>&1` 收集日志时，已安装插件的暂存目录清理警告会进入日志，脚本仍按安装结果返回。
 
 ## 连接通道
 
@@ -61,7 +63,7 @@ python -X utf8 deploy-plugins.py --select none
 
 部署多个插件可用 `python -X utf8 deploy-plugins.py --select sysmon,motrix`。只部署 sysmon 也可用 PowerShell 入口 `.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1 -Channel socat`。
 
-两条通道都使用同一个插件包和 NAS 安装入口。sysmon 使用 `deploy/deploy2.sh`，其余三个使用 `deploy/deploy.sh`。Motrix 还会收到 NAS 地址参数。按单个插件 ID 打包或部署时，只检查该插件的 `INFO` 和安装脚本。列出插件、编号选择和多选仍按完整列表处理。
+两条通道都使用同一个插件包和 NAS 安装入口。sysmon 使用 `deploy/deploy2.sh`，其余三个使用 `deploy/deploy.sh`。Motrix 还会收到 NAS 地址参数。按单个插件 ID 打包或部署时，只检查该插件的 `INFO` 和安装脚本。按 ID 部署时直接显示所选插件的名称、ID 和版本。编号选择和多选沿用 `--list` 的完整列表及顺序。
 
 批量部署时，准备、上传或安装失败都会停止后续部署。socat 安装结果未确认时会保留暂存目录，请先检查插件状态再决定是否重试。若提示“已安装，暂存目录清理未确认”，只需检查提示中的暂存目录，无需重新安装。工具会继续处理后续插件，全部安装成功时退出码为 0。
 

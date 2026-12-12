@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import shutil
 import socket
@@ -10,6 +11,7 @@ import threading
 import unittest
 import zipfile
 from argparse import Namespace
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -84,14 +86,19 @@ class DeployPluginsTests(unittest.TestCase):
             root = Path(temp)
             selected = root / 'xiaomi-nas-plugin-sysmon'
             (selected / 'deploy').mkdir(parents=True)
-            (selected / 'INFO').write_text('{"plugin":"sysmon"}', encoding='utf-8')
+            (selected / 'INFO').write_text('{"plugin":"sysmon","name":"系统状态","version":"1.2.3"}',
+                                           encoding='utf-8')
             (selected / 'deploy/deploy2.sh').touch()
             sibling = root / 'xiaomi-nas-plugin-dockerctl'
             sibling.mkdir()
             (sibling / 'INFO').write_text('{incomplete', encoding='utf-8')
 
             args = ['--host', 'nas.example.test', '--uid', '123', '--select']
-            self.assertEqual(deploy.main(args + [' SysMon '], root=root), 0)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(deploy.main(args + [' SysMon '], root=root), 0)
+            self.assertIn('系统状态 (sysmon, 1.2.3)', output.getvalue())
+            self.assertNotRegex(output.getvalue(), r'(?m)^\s*(?:\d+|a)\. ')
+            self.assertNotIn('可部署插件', output.getvalue())
             self.assertEqual(install.call_args.args[0].plugin_id, 'sysmon')
             with patch.object(deploy, 'read_config', side_effect=AssertionError('unexpected config read')):
                 for selection in ('missing', 'dockerctl', '1', 'all', 'sysmon,dockerctl'):
@@ -100,6 +107,30 @@ class DeployPluginsTests(unittest.TestCase):
                 self.assertEqual(deploy.main(['--list', '--select', 'sysmon'], root=root), 1)
             client.assert_called_once()
             install.assert_called_once()
+
+    def test_list_and_numeric_selection_keep_the_full_menu_order(self):
+        with redirect_stdout(io.StringIO()) as listing:
+            self.assertEqual(deploy.main(['--list', '--select', 'sysmon']), 0)
+        with patch.object(deploy, 'read_config', return_value={}), patch.object(deploy, 'make_client'), \
+                patch.object(deploy, 'deploy_plugin') as install, redirect_stdout(io.StringIO()) as menu:
+            self.assertEqual(deploy.main(['--host', 'nas.example.test', '--uid', '123', '--select', '1']), 0)
+        for number, plugin in enumerate(deploy.discover_plugins(), 1):
+            entry = f'{number}. {plugin.name} ({plugin.plugin_id}, {plugin.version})'
+            self.assertIn(entry, listing.getvalue())
+            self.assertIn(entry, menu.getvalue())
+        install.assert_called_once()
+        self.assertEqual(install.call_args.args[0].plugin_id, 'dockerctl')
+
+    def test_interactive_menu_with_one_plugin_still_allows_cancel(self):
+        plugins = deploy.discover_plugins(only='sysmon')
+        with patch.object(deploy, 'discover_plugins', return_value=plugins), \
+                patch.object(deploy, 'read_config', return_value={}), patch.object(deploy, 'make_client'), \
+                patch.object(deploy, 'deploy_plugin') as install, patch('builtins.input', return_value='0') as prompt, \
+                redirect_stdout(io.StringIO()) as menu:
+            self.assertEqual(deploy.main(['--host', 'nas.example.test', '--uid', '123']), 0)
+        prompt.assert_called_once()
+        self.assertIn('0. 全部不部署', menu.getvalue())
+        install.assert_not_called()
 
     def test_pack_only_keeps_one_canonical_copy_of_each_bootstrap(self):
         with tempfile.TemporaryDirectory() as temp:

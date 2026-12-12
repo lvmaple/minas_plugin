@@ -717,7 +717,12 @@ def main(argv=None, root=ROOT):
             print(f"正在测试 SSH：{connection.user}@{connection.host}:{connection.port} "
                   f"({connection.transport})")
         client.check_connection()
-        selected = select_plugins(plugins, args.select)
+        if explicit_id is not None:
+            selected = plugins
+            plugin = selected[0]
+            print(f"已选择插件 {plugin.name} ({plugin.plugin_id}, {plugin.version})")
+        else:
+            selected = select_plugins(plugins, args.select)
         if not selected:
             print("未选择插件，没有上传或部署任何内容。")
             return 0
