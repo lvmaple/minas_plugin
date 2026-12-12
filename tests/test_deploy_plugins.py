@@ -177,17 +177,16 @@ class DeployPluginsTests(unittest.TestCase):
         args = Namespace(host=None, uid=None, ssh_key=None, user=None,
                          port=None, transport=None, channel=None,
                          shell_port=None, cert_dir=None)
-        config = {"host": "nas.local", "uid": "123", "ssh_key": "",
+        config = {"host": "nas.local", "uid": "123", "ssh_key": "", "channel": "ssh",
                   "user": "root", "port": 2222, "transport": "native"}
         with patch("builtins.input") as prompt:
             connection = deploy.make_connection(args, config)
         prompt.assert_not_called()
         self.assertEqual(connection, deploy.Connection(
-            "nas.local", "123", "root", 2222, None, "native"))
+            "nas.local", "123", "root", 2222, None, "native", "ssh"))
 
     def test_example_config_works_once_host_and_uid_are_filled(self):
-        """The README tells a new user to copy deploy-config.example.json: it must parse, and its untouched
-        defaults must build an SSH client (a blank ssh_key means the SSH default configuration)."""
+        """Filling host and uid in the template must select the supported channel."""
         config = json.loads((deploy.ROOT / 'deploy-config.example.json').read_text(encoding='utf-8'))
         args = Namespace(host=None, uid=None, ssh_key=None, user=None,
                          port=None, transport=None, channel=None,
@@ -197,10 +196,41 @@ class DeployPluginsTests(unittest.TestCase):
             connection = deploy.make_connection(args, dict(config, host='nas.local', uid='123'))
             self.assertIsNone(connection.ssh_key)
             self.assertEqual((connection.user, connection.port, connection.shell_port), ('root', 22, 2323))
-            deploy.SshClient(connection)
+            self.assertEqual(connection.channel, "socat")
+
+    def test_channel_defaults_and_explicit_overrides_on_each_platform(self):
+        for platform in ("nt", "posix"):
+            for config, option, expected in (
+                    ({}, None, "socat"),
+                    ({"channel": "auto"}, None, "socat"),
+                    ({"channel": "ssh"}, None, "ssh"),
+                    ({"channel": "ssh"}, "auto", "socat"),
+                    ({"channel": "ssh"}, "socat", "socat"),
+                    ({"channel": "socat"}, "ssh", "ssh")):
+                args = Namespace(host="nas.local", uid="123", channel=option, port=None, user=None,
+                                 ssh_key="", transport="native", shell_port=None, cert_dir=None)
+                with self.subTest(platform=platform, config=config, option=option), \
+                        patch.object(deploy, "os", Namespace(name=platform)):
+                    self.assertEqual(deploy.make_connection(args, config).channel, expected)
+
+    def test_only_the_selected_channel_prompts_or_validates_its_settings(self):
+        args = Namespace(host="nas.local", uid="123", channel="socat", port=None, user=None,
+                         ssh_key=None, transport=None, shell_port=None, cert_dir=None)
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=AssertionError("unexpected SSH prompt")):
+            self.assertEqual(deploy.make_connection(args, {}).channel, "socat")
+            config = dict(user="invalid!", port="invalid", transport="invalid", shell_port="4567")
+            self.assertEqual(deploy.make_connection(args, config).shell_port, 4567)
+            for port in ("invalid", -1, 65536, None):
+                with self.subTest(port=port), self.assertRaisesRegex(ValueError, "socat"):
+                    deploy.make_connection(args, {"shell_port": port})
+            args.channel = "ssh"
+            args.ssh_key = ""
+            self.assertEqual(deploy.make_connection(args, {"shell_port": "invalid"}).channel, "ssh")
 
     def test_none_option_checks_ssh_but_never_uploads(self):
-        with patch.object(deploy.SshClient, "check_connection") as check, \
+        with patch.object(deploy, "read_config", return_value={}), \
+             patch.object(deploy.SshClient, "check_connection") as check, \
              patch.object(deploy, "deploy_plugin") as install:
             result = deploy.main(["--host", "nas.local", "--uid", "123",
                                   "--transport", "native", "--ssh-key=",
@@ -209,6 +239,14 @@ class DeployPluginsTests(unittest.TestCase):
         self.assertEqual(result, 0)
         check.assert_called_once()
         install.assert_not_called()
+
+    def test_ssh_empty_exec_response_does_not_claim_wrong_user(self):
+        client = deploy.SshClient(deploy.Connection("nas.local", "123", channel="ssh"))
+        for output, reason in (("", "SSH.*无输出"), ("1001\n", "不是 root")):
+            result = subprocess.CompletedProcess([], 0, output, "")
+            with self.subTest(output=output), patch.object(client, "ssh", return_value=result):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    client.check_connection()
 
     def test_fix_text_crlf_only_touches_text_suffixes(self):
         with tempfile.TemporaryDirectory() as temp:

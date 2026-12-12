@@ -1,6 +1,6 @@
 """Local shell replay and HTTP fixtures; never connect to a NAS or deploy."""
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -44,7 +44,7 @@ class SocatCommandTests(unittest.TestCase):
         client.connection = SimpleNamespace(host='nas.example.test', shell_port=2323)
         with patch.object(deploy, 'os', SimpleNamespace(name=platform)), \
                 patch.object(deploy.shutil, 'which', return_value='fixture-wsl'), \
-                patch.object(deploy.subprocess, 'run', return_value=SimpleNamespace(stdout='')) as run:
+                patch.object(deploy.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             client.run_command(script)
         args = run.call_args.args[0]
         formatter, separator, receiver = args[-1].rpartition(' | timeout ')
@@ -133,6 +133,49 @@ class SocatCommandTests(unittest.TestCase):
     def test_long_wire_setup_echo_does_not_obscure_command_output(self):
         wire = self.render_wire('posix', "printf 'fixture ready\\n'").decode()
         self.assertEqual(deploy.SocatClient._strip_noise(wire + 'fixture ready\n'), 'fixture ready')
+
+
+class ConnectionCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.client = deploy.SocatClient.__new__(deploy.SocatClient)
+        self.client.connection = deploy.Connection('nas.example.test', '123')
+
+    def test_partial_or_wrong_user_check_fails(self):
+        for output in ('', '0', '0\nid: unknown user', '0\n1000\n/usr/bin/unzip',
+                       '1000\nMINAS_CHECK_OK', '0\nprefix MINAS_CHECK_OK'):
+            with self.subTest(output=output), patch.object(self.client, 'run_command', return_value=output):
+                with self.assertRaises(RuntimeError):
+                    self.client.check_connection()
+
+    def test_none_checks_prerequisites_without_uploading(self):
+        output = '0\n1000\n/usr/bin/unzip\n/usr/bin/python3\nMINAS_CHECK_OK\n'
+        config = {'host': 'nas.example.test', 'uid': '123'}
+        self.client.cert_dir = 'fixture'
+        with patch.object(deploy, 'read_config', return_value=config), \
+                patch.object(deploy, 'SocatClient', return_value=self.client), \
+                patch.object(self.client, 'run_command', return_value=output) as run, \
+                patch.object(self.client, 'upload') as upload, \
+                patch.object(deploy, 'SshClient', side_effect=AssertionError('unexpected SSH')), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(deploy.main(['--select', 'none']), 0)
+        self.assertIn('MINAS_CHECK_OK', run.call_args.args[0])
+        upload.assert_not_called()
+
+    def test_local_command_failure_overrides_partial_stdout(self):
+        for code, stderr, match in ((124, '', '超时'), (127, 'nc: not found', 'nc'),
+                                    (1, 'connection refused', 'connection refused')):
+            result = subprocess.CompletedProcess([], code, '0\nMINAS_CHECK_OK\n', stderr)
+            with self.subTest(code=code), patch.object(deploy.shutil, 'which', return_value='fixture'), \
+                    patch.object(deploy.subprocess, 'run', return_value=result):
+                with self.assertRaisesRegex(RuntimeError, match):
+                    self.client.check_connection()
+
+    def test_launcher_timeout_is_a_cli_error_without_command_text(self):
+        with patch.object(deploy.shutil, 'which', return_value='fixture'), \
+                patch.object(deploy.subprocess, 'run', side_effect=subprocess.TimeoutExpired('secret', 45)):
+            with self.assertRaisesRegex(RuntimeError, '超时') as exc:
+                self.client.check_connection()
+        self.assertNotIn('secret', str(exc.exception))
 
 
 class FragmentedReader(io.RawIOBase):
@@ -299,6 +342,25 @@ class SocatResponseTests(unittest.TestCase):
             message = self.failure(self.client._webdav_password)
         self.assertIn('get_pool_info 获取 WebDAV 凭据失败：OSError: connection refused', message)
 
+    def test_unframed_credentials_never_reach_cli_diagnostics(self):
+        secret = b'{"data":{"webDAV":{"username":"private-name","password":"private-password"}}}\r\n'
+        reply = ReplySocket(secret)
+        err = io.StringIO()
+        self.client.cert_dir = 'fixture'
+        self.client.check_connection = MagicMock()
+        config = {'host': 'nas.example.test', 'uid': '123', 'channel': 'socat'}
+        with patch.object(deploy, 'read_config', return_value=config), \
+                patch.object(deploy, 'SocatClient', return_value=self.client), \
+                patch.object(deploy.socket, 'create_connection', return_value=reply), \
+                patch.object(deploy, 'deploy_plugin', side_effect=lambda *_: self.client._webdav_password()), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()):
+            self.assertEqual(deploy.main(['--select', 'pcbackup']), 1)
+        self.assertIn('BadStatusLine', err.getvalue())
+        self.assertNotIn('private-name', err.getvalue())
+        self.assertNotIn('private-password', err.getvalue())
+        self.assertIsNone(self.client._webdav_auth)
+        self.assertTrue(reply.closed)
+
     def upload(self, reply, remote='/pool0/data/.deploy_staging-fixture/plugin.zip'):
         self.client._webdav_auth = 'Basic already-fetched'
         with patch.object(deploy.socket, 'create_connection', return_value=reply) as connect:
@@ -396,7 +458,8 @@ class SocatStagingTests(unittest.TestCase):
         self.addCleanup(uuid.stop)
         self.mark = f'MINAS_DEPLOY_OK_{self.attempt}'
         self.stage = f'/home/u1234/pool0/data/.deploy_staging-motrix-{self.attempt}'
-        self.client.run_command.return_value = self.mark
+        self.ready = f'MINAS_STAGE_OK_{self.attempt}'
+        self.client.run_command.side_effect = [self.ready, self.mark, '']
 
     def test_user_ownership_and_directory_mode_are_set_before_upload(self):
         with redirect_stdout(io.StringIO()):
@@ -405,6 +468,7 @@ class SocatStagingTests(unittest.TestCase):
         self.assertIn(f'mkdir -p {self.stage} && ', setup)
         self.assertIn(f'chown u1234:u1234 {self.stage} && ', setup)
         self.assertIn(f'chmod 755 {self.stage}', setup)
+        self.assertIn(self.ready, setup)
         self.assertEqual([call[0] for call in self.client.mock_calls[:2]], ['run_command', 'upload'])
         self.client.upload.assert_called_once_with(Path('fixture.zip'),
                                                    f'/pool0/data/.deploy_staging-motrix-{self.attempt}/motrix.zip')
@@ -420,8 +484,15 @@ class SocatStagingTests(unittest.TestCase):
             deploy._deploy_via_socat(self.plugin, self.connection, self.client, Path('fixture.zip'))
         self.client.upload.assert_not_called()
 
+    def test_unconfirmed_stage_stops_before_upload(self):
+        self.client.run_command.side_effect = [f'mkdir: permission denied\nMINAS_STAGE_OK_{self.retry}']
+        with self.assertRaisesRegex(RuntimeError, '暂存目录'):
+            deploy._deploy_via_socat(self.plugin, self.connection, self.client, Path('fixture.zip'))
+        self.client.upload.assert_not_called()
+        self.client.run_command.assert_called_once()
+
     def test_failed_install_does_not_accept_existing_info(self):
-        self.client.run_command.side_effect = ['', 'cold-boot metadata not prepared', 'DEPLOY_OK', '']
+        self.client.run_command.side_effect = [self.ready, 'cold-boot metadata not prepared', 'DEPLOY_OK', '']
 
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, 'cold-boot metadata not prepared') as failure:
             deploy._deploy_via_socat(self.plugin, self.connection, self.client, Path('fixture.zip'))
@@ -431,8 +502,8 @@ class SocatStagingTests(unittest.TestCase):
 
     def test_nonexact_marker_fails_and_retry_uses_its_own_stage(self):
         self.client.run_command.side_effect = [
-            '', f'Motrix ready {self.mark}\nfixture install failed',
-            '', f'install output\nMINAS_DEPLOY_OK_{self.retry}\n', '',
+            self.ready, f'Motrix ready {self.mark}\nfixture install failed',
+            f'MINAS_STAGE_OK_{self.retry}', f'install output\nMINAS_DEPLOY_OK_{self.retry}\n', '',
         ]
 
         with redirect_stdout(io.StringIO()):

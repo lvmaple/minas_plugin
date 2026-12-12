@@ -305,10 +305,21 @@ class ResponseReadTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "响应不完整, 对端关闭了连接"):
                     self.read(answer, b"")
 
-    def test_answer_delimited_by_the_connection_close_is_returned_as_before(self):
+    def test_last_chunk_requires_the_final_empty_line(self):
+        end = CHUNKED_HEAD + b"2\r\n{}\r\n0\r\n"
+        for suffix in (b"", b"\r", b"X-Test: partial", b"X-Test: ok\r\n"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(OSError, "响应不完整"):
+                self.read(end + suffix, b"")
+        complete = end + b"X-Test: ok\r\n\r\n"
+        self.assertEqual(self.read(complete, RESET), complete)
+
+    def test_close_delimited_body_requires_eof(self):
         head = b"HTTP/1.1 200 OK\r\n\r\n"
         self.assertEqual(self.read(head + b"{}", b""), head + b"{}")     # clean close
-        self.assertEqual(self.read(head + b"{}", RESET), head + b"{}")   # framing cannot tell
+        with self.assertRaisesRegex(OSError, "响应不完整"):
+            self.read(head + b"partial", RESET)
+        with self.assertRaisesRegex(OSError, "响应不完整"):
+            self.read(head + b"partial", *([socket.timeout()] * 3))
 
     def test_bodiless_success_statuses_carry_no_body_to_wait_for(self):
         self.assertEqual(self.read(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", b""),

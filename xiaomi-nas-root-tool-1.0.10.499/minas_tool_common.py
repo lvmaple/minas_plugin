@@ -118,10 +118,8 @@ def split_response(raw):
     return code, head, body
 
 
-def _incomplete(raw):
-    """已收到的字节, 按响应自身的分帧判断是否确定没收全: 响应头没收完、Content-Length
-    没收满、chunked 没走到结束块。既无 Content-Length 也非 chunked 的响应以连接关闭分界,
-    无从判断, 按收全处理。"""
+def _incomplete(raw, *, eof):
+    """有明确长度或分块时检查完整边界，否则必须收到 EOF，超时和读取错误不能视为结束。"""
     head, sep, body = raw.partition(b"\r\n\r\n")
     if not sep:
         return True
@@ -142,11 +140,13 @@ def _incomplete(raw):
             except ValueError:
                 return True
             if size == 0:
-                return False
-            pos = end + 2 + size + 2
-            if pos > len(body):
+                # 零块之后还可能有 trailer，最后的空行才是消息结束位置。
+                return body.find(b"\r\n\r\n", end) < 0
+            data_end = end + 2 + size
+            if size < 0 or body[data_end:data_end + 2] != b"\r\n":
                 return True
-    return False
+            pos = data_end + 2
+    return not eof
 
 
 def _read_response(sock, timeout):
@@ -155,6 +155,7 @@ def _read_response(sock, timeout):
     chunks = []
     idle = 0
     ended = None
+    eof = False
     sock.settimeout(timeout)
     while True:
         try:
@@ -172,10 +173,11 @@ def _read_response(sock, timeout):
                 idle = 0
                 chunks.append(data)
                 continue
+            eof = True
             ended = "对端关闭了连接"
         break
     raw = b"".join(chunks)
-    if _incomplete(raw):
+    if _incomplete(raw, eof=eof):
         raise OSError("响应不完整, %s" % ended)
     return raw
 

@@ -1,8 +1,22 @@
-# sysmon 部署到小米 NAS — 从零实操指南
+# sysmon 部署到小米 NAS
 
-面向场景：插件代码在 **Windows 电脑** `<PROJECT_DIR>\xiaomi-nas-plugin-sysmon\`，要装到**小米 NAS** 上，让米家 App 能打开「系统状态」。
+## 当前部署方式
 
----
+请先阅读[统一部署说明](../DEPLOY-PLUGINS.md)，核对 NAS 地址、米家数字 UID、受信任的管理通道和客户端证书。所有平台默认使用 `socat`。Windows 需在 WSL 中提供 Bash、`timeout` 和 `nc`。
+
+在仓库根目录执行以下任一命令。PowerShell 脚本调用同一部署工具，给脚本加 `-OnlyPack` 可离线打包。
+
+- Python `python -X utf8 deploy-plugins.py --select sysmon`
+- PowerShell `.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1`
+
+当前安装脚本为 `deploy/deploy2.sh`，使用标准 `src/` 布局并准备冷启动校验。部署后重新打开米家 App，确认「系统状态」能显示 CPU、内存和磁盘数据。
+
+## 旧版手工部署参考
+
+以下内容仅用于维护原有 `pluginsrc` 布局，涉及的 `deploy.sh`、打包路径和回滚步骤均不适用于当前统一入口。旧版 SSH 流程要求已有管理员权限、SSH 远程执行及 SCP 上传能力。只能通过 SSH 认证的原厂固件不适用。
+
+<details>
+<summary>展开旧版操作与验收步骤</summary>
 
 ## 你将需要
 
@@ -50,9 +64,6 @@ ssh root@192.168.1.50
 # 密码 / 密钥按你平时的方式
 ```
 
-小米 NAS 的 SSH 开启方式与型号相关（有的在「更多设置 → 开发者/SSH」，有的需要先开开发模式）。  
-**如果 `ssh root@` 连不上，先解决 SSH/root 权限，否则后面全部做不了。**
-
 ---
 
 ## 第 1 步：把插件打包成 zip（Windows 上）
@@ -71,7 +82,7 @@ Compress-Archive -Path xiaomi-nas-plugin-sysmon -DestinationPath sysmon-plugin.z
 
 ## 第 2 步：传到 NAS
 
-### 方式 A：scp（推荐）
+### 方式 A：scp（仅限支持 SCP 的环境）
 
 ```powershell
 cd <PROJECT_DIR>
@@ -264,3 +275,5 @@ A: 插件会注册到别人的用户名下或找不到文件。先 `ls /nas/pool
 
 **Q: 能不能不改 nginx？**  
 A: 可以只部署 UI + plugin.cgi（登录态访问 UI），但 `api/*` 要让 UI 读到数据，通常仍需一条 nginx 反代（场景 A）。用 `deploy.sh` 会帮你插好。
+
+</details>

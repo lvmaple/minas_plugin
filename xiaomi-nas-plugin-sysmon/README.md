@@ -24,7 +24,8 @@ xiaomi-nas-plugin-sysmon/
 │   ├── app.js
 │   └── icon.png                # 300×300 PNG
 ├── deploy/
-│   ├── deploy.sh               # 一键部署（NAS 上 root 执行）
+│   ├── deploy2.sh              # 当前部署入口
+│   ├── deploy.sh               # 旧版 pluginsrc 布局
 │   ├── sysmon.service          # systemd 单元
 │   ├── nginx-location.conf     # Nginx 反代规则
 │   └── list-entry.json         # .list 注册片段
@@ -51,11 +52,20 @@ API 端点（经 Nginx / plugin.cgi 转发）：
 | `api/docker` | 仅 Docker 容器 |
 | `api/health` | 健康检查 |
 
-## 手动部署步骤
+## 部署到 NAS
 
-`deploy/deploy2.sh`（统一部署工具与 PowerShell 使用的入口）准备原厂冷启动完整性校验所需的目录及 `INFO.abstract`。下方 `pluginsrc` 旧布局只保留为手动部署参考，不适用于[挂盘后启动协调](../nas-recovery/README.md)。
+从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。加 `-OnlyPack` 可离线打包，无需 NAS 地址和 UID。连接配置和本地依赖见[统一部署说明](../DEPLOY-PLUGINS.md)。
+
+- Python `python -X utf8 deploy-plugins.py --select sysmon`
+- PowerShell `.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1`
+
+两个入口均使用 `deploy/deploy2.sh`。脚本将源码复制到标准 `src/` 布局，准备原厂冷启动完整性校验所需的目录及 `INFO.abstract`，更新插件入口、注册、systemd 和 Nginx 配置，随后安装恢复快照并验收。
 
 `deploy/deploy2.sh` 的开机恢复先生成服务配置，再异步排入业务服务启动，避免启动顺序互相等待。恢复过程与其他插件共用锁，防止同时覆盖插件列表和 Nginx 配置；日常监控不获取该锁。
+
+## 旧版手工部署参考
+
+下方步骤只用于维护已有的 `pluginsrc` 旧布局，不适用于[挂盘后启动协调](../nas-recovery/README.md)。使用统一入口时请跳过本节。
 
 > 在小米 NAS 上以 **root** 执行。所有路径中的 `<uid>` 替换为实际数字 UID（**无 u 前缀**）。
 
@@ -164,14 +174,6 @@ curl -k https://NAS:443/plugin/${UID_NUM}/sysmon/api/info
 # 浏览器打开 https://NAS:443/plugin/${UID_NUM}/sysmon/index.html
 # 或杀掉米家 App 重进，在应用市场点击「系统状态」
 ```
-
-## 一键部署
-
-```bash
-sh deploy/deploy2.sh <NAS_UID>
-```
-
-脚本会自动完成：复制源码到标准 `src/` 布局 → 准备开机完整性校验 → www 软链/图标 → .list 合并（自动备份）→ systemd 启动 → Nginx 注入 → 安装恢复快照并验收。需要旧 `pluginsrc` 布局时，仍可显式运行 `deploy/deploy.sh`，但不能纳入冷启动协调。
 
 ## 常见坑对照
 
