@@ -24,11 +24,17 @@ with Path(__file__).with_name('calls.jsonl').open('a', encoding='utf-8') as log:
     print(json.dumps(sys.argv[1:]), file=log)
 sys.exit(int(os.environ['TEST_DEPLOY_EXIT']))
 """
+PARENT = """
+try { & $env:TEST_WRAPPER }
+catch { "caught $LASTEXITCODE"; exit $LASTEXITCODE }
+exit 0
+"""
 
 
 @unittest.skipUnless(SHELLS, "PowerShell is required to exercise the deployment wrappers")
 class PluginUploadWrapperTests(unittest.TestCase):
-    def run_wrapper(self, shell, plugin, arguments, expected_options, exit_code=0):
+    def run_wrapper(self, shell, plugin, arguments, expected_options, exit_code=0,
+                    *, via_parent=False, interpreters=("python", "python3")):
         with tempfile.TemporaryDirectory(prefix="plugin 测试 & ") as temp:
             root = Path(temp)
             plugin_dir = root / ("xiaomi-nas-plugin-" + plugin)
@@ -39,21 +45,32 @@ class PluginUploadWrapperTests(unittest.TestCase):
             (root / "deploy-plugins.py").write_text(STUB, encoding="utf-8")
 
             # Use an unrelated working directory and keep SSH, SCP and WSL off PATH.
-            python_dir = Path(sys.executable).parent
+            paths = [str(root)]
             options = ["-NoProfile", "-NonInteractive"]
-            if os.name != "nt":
-                (root / "python").symlink_to(sys.executable)
-                python_dir = root
-            else:
+            if os.name == "nt":
                 options.extend(["-ExecutionPolicy", "RemoteSigned"])
+                if "python" in interpreters:
+                    paths.insert(0, str(Path(sys.executable).parent))
+                if "python3" in interpreters:
+                    (root / "python3.cmd").write_text('@"%TEST_PYTHON%" %*\n', encoding="ascii")
+            else:
+                for name in interpreters:
+                    (root / name).symlink_to(sys.executable)
             workdir = root / "working"
             workdir.mkdir()
+            command = ["-Command", PARENT] if via_parent else ["-File", str(wrapper), *arguments]
+            env = dict(os.environ, PATH=os.pathsep.join(paths), TEST_DEPLOY_EXIT=str(exit_code),
+                       TEST_PYTHON=sys.executable, TEST_WRAPPER=str(wrapper))
             result = subprocess.run(
-                [shell, *options, "-File", str(wrapper), *arguments],
-                cwd=workdir, env=dict(os.environ, PATH=str(python_dir), TEST_DEPLOY_EXIT=str(exit_code)),
-                capture_output=True, timeout=20)
+                [shell, *options, *command], cwd=workdir, env=env, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, exit_code, result)
-            if exit_code:
+            if not interpreters:
+                self.assertIn(b"python3", result.stderr)
+                self.assertFalse((root / "calls.jsonl").exists())
+                return
+            if via_parent:
+                self.assertEqual(result.stdout.strip(), f"caught {exit_code}".encode())
+            elif exit_code:
                 self.assertEqual(result.stdout.strip(), b"", "wrapper announced success after failure")
             calls = (root / "calls.jsonl").read_text(encoding="utf-8").splitlines()
             if expected_options is None:
@@ -73,6 +90,23 @@ class PluginUploadWrapperTests(unittest.TestCase):
             for plugin in PLUGINS:
                 with self.subTest(shell=shell, plugin=plugin):
                     self.run_wrapper(shell, plugin, ["-OnlyPack"], None)
+
+    def test_python3_alone_is_sufficient_for_offline_packaging(self):
+        for shell in SHELLS:
+            for plugin in PLUGINS:
+                with self.subTest(shell=shell, plugin=plugin):
+                    self.run_wrapper(shell, plugin, ["-OnlyPack"], None, interpreters=("python3",))
+
+    def test_missing_interpreter_fails_before_deployment(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.run_wrapper(shell, "sysmon", [], [], exit_code=1, interpreters=())
+
+    def test_parent_powershell_can_catch_deployment_failure(self):
+        for shell in SHELLS:
+            for plugin in PLUGINS:
+                with self.subTest(shell=shell, plugin=plugin):
+                    self.run_wrapper(shell, plugin, [], [], exit_code=17, via_parent=True)
 
     def test_explicit_settings_and_deployment_failure_reach_the_caller(self):
         for shell in SHELLS:

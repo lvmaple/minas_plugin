@@ -664,6 +664,12 @@ class ResponseOverTlsTests(unittest.TestCase):
                     response = self.api(answer, ending)
                     self.assertEqual(response["data"]["webDAV"]["username"], "u90000123")
 
+    def test_close_delimited_answer_requires_clean_tls_shutdown(self):
+        answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + self.BODY
+        self.assertEqual(self.api(answer, tls_fixture.clean)["code"], 0)
+        with self.assertRaisesRegex(COMMON.ApiError, "响应不完整"):
+            self.api(answer, tls_fixture.abrupt)
+
     def test_answer_cut_off_midway_is_a_network_failure_naming_the_cause(self):
         answers = (self.LENGTH + self.BODY[:20], self.CHUNKED + self.BODY[:20],
                    b"HTTP/1.1 200 OK\r\nContent-Len")

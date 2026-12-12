@@ -2,7 +2,7 @@
 
 在仓库根目录运行 `python -X utf8 deploy-plugins.py`。工具读取配置并检查连接，随后列出可部署的插件。可以输入编号或插件 ID，多个选项用逗号分隔。输入 `a` 部署全部，输入 `0` 退出。
 
-四个插件的 `deploy/package-and-upload.ps1` 复用这个入口，自动选中各自的插件。两种入口都需要 Python 3.10 或更新版本。Linux 和 macOS 若只提供 `python3`，请用它代替下方 Python 命令中的 `python`。
+四个插件的 `deploy/package-and-upload.ps1` 复用这个入口，自动选中各自的插件。两种入口都需要 Python 3.10 或更新版本。PowerShell 优先使用 `python`，找不到时使用 `python3`，执行失败不会换解释器重试。用 `-File` 独立运行时保留 Python 的退出码，父脚本用 `&` 调用时可用 `try/catch` 捕获失败。Linux 和 macOS 若只提供 `python3`，请用它代替下方 Python 命令中的 `python`。
 
 ## 连接通道
 
@@ -61,7 +61,9 @@ python -X utf8 deploy-plugins.py --select none
 
 部署多个插件可用 `python -X utf8 deploy-plugins.py --select sysmon,motrix`。只部署 sysmon 也可用 PowerShell 入口 `.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1 -Channel socat`。
 
-两条通道都使用同一个插件包和 NAS 安装入口。sysmon 使用 `deploy/deploy2.sh`，其余三个使用 `deploy/deploy.sh`。Motrix 还会收到 NAS 地址参数。工具只列出具备 `INFO` 和安装脚本的插件。多选时若某个插件安装失败，后续安装停止。
+两条通道都使用同一个插件包和 NAS 安装入口。sysmon 使用 `deploy/deploy2.sh`，其余三个使用 `deploy/deploy.sh`。Motrix 还会收到 NAS 地址参数。按单个插件 ID 打包或部署时，只检查该插件的 `INFO` 和安装脚本。列出插件、编号选择和多选仍按完整列表处理。
+
+批量部署时，准备、上传或安装失败都会停止后续部署。socat 安装结果未确认时会保留暂存目录，请先检查插件状态再决定是否重试。若提示“已安装，暂存目录清理未确认”，只需检查提示中的暂存目录，无需重新安装。工具会继续处理后续插件，全部安装成功时退出码为 0。
 
 安装脚本会修改 NAS 上的插件目录、注册信息和相关服务。运行前请确认选择的插件及其专属部署要求；例如 Motrix 要求 NAS 上已有相应 Docker 镜像。
 
@@ -71,7 +73,7 @@ python -X utf8 deploy-plugins.py --select none
    nc 执行的脚本文本也会在本地编码前统一为 LF，避免 Windows 换行导致 Bash 失败；base64 传输后的正文不再经过 `tr` 改写。
 2. **PATH 补全**：socat 通道执行时自动 `export PATH=$PATH:/usr/sbin:/sbin`（iptables 等工具在 /sbin，非交互 shell 找不到）
 3. SSH 根据远端退出状态判定部署结果。socat 分别确认前置检查、暂存目录准备和安装结果。暂存目录未确认时不会上传，安装未确认时停止后续部署并保留本次暂存目录供排查。
-4. **HTTP 响应**：获取 WebDAV 凭据时使用 Python 标准库处理 Content-Length、连接关闭及单块/多块 chunked 响应，完整读取后再解析 JSON。HTTP 错误或传输截断不会缓存为成功结果，可以重新请求。
+4. 获取 WebDAV 凭据时，分块响应必须收到结束空行，依赖连接关闭判断长度的响应必须正常结束 TLS 连接。响应不完整时不会缓存凭据。WebDAV 上传仅在收到 HTTP 200、201 或 204 后继续安装。
 5. **暂存目录权限**：上传前将部署暂存目录归属设为插件系统用户名 `u<uid>`，权限为 `755`，避免 root 创建的目录阻止 WebDAV 用户写入；米家数字 UID 不直接作为系统 UID 使用。
 
 ## 本地回归

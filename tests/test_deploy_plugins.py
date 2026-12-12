@@ -78,6 +78,29 @@ class DeployPluginsTests(unittest.TestCase):
             with zipfile.ZipFile(archive) as packed:
                 self.assertEqual(json.loads(packed.read('INFO'))['plugin'], 'dockerctl')
 
+    def test_deploy_by_id_only_reads_the_requested_plugin(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(deploy, 'make_client') as client, \
+                patch.object(deploy, 'deploy_plugin') as install:
+            root = Path(temp)
+            selected = root / 'xiaomi-nas-plugin-sysmon'
+            (selected / 'deploy').mkdir(parents=True)
+            (selected / 'INFO').write_text('{"plugin":"sysmon"}', encoding='utf-8')
+            (selected / 'deploy/deploy2.sh').touch()
+            sibling = root / 'xiaomi-nas-plugin-dockerctl'
+            sibling.mkdir()
+            (sibling / 'INFO').write_text('{incomplete', encoding='utf-8')
+
+            args = ['--host', 'nas.example.test', '--uid', '123', '--select']
+            self.assertEqual(deploy.main(args + [' SysMon '], root=root), 0)
+            self.assertEqual(install.call_args.args[0].plugin_id, 'sysmon')
+            with patch.object(deploy, 'read_config', side_effect=AssertionError('unexpected config read')):
+                for selection in ('missing', 'dockerctl', '1', 'all', 'sysmon,dockerctl'):
+                    with self.subTest(selection=selection):
+                        self.assertEqual(deploy.main(args + [selection], root=root), 1)
+                self.assertEqual(deploy.main(['--list', '--select', 'sysmon'], root=root), 1)
+            client.assert_called_once()
+            install.assert_called_once()
+
     def test_pack_only_keeps_one_canonical_copy_of_each_bootstrap(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -259,6 +259,19 @@ def find_cert_dir(explicit, uid):
     return None
 
 
+class _WebDavResponse(http.client.HTTPResponse):
+    def _read_and_discard_trailer(self):
+        # 标准库容忍最后一个分块后直接 EOF。缓存凭据前必须读到结束空行。
+        while True:
+            line = self.fp.readline(http.client._MAXLINE + 1)
+            if len(line) > http.client._MAXLINE:
+                raise http.client.LineTooLong("trailer line")
+            if not line.endswith(b"\r\n"):
+                raise http.client.IncompleteRead(b"")
+            if line == b"\r\n":
+                return
+
+
 class SocatClient:
     """经 root shell TCP 通道执行命令 + WebDAV mTLS 上传（不依赖 SSH exec）。
 
@@ -391,13 +404,13 @@ class SocatClient:
         request = json.dumps({"selector": ["webDAV"]}).encode()
         try:
             with socket.create_connection((self.connection.host, 443), timeout=10) as raw:
-                with self.ctx.wrap_socket(raw, server_hostname=self.server_cn) as stream:
+                with self.ctx.wrap_socket(raw, server_hostname=self.server_cn, suppress_ragged_eofs=False) as stream:
                     stream.settimeout(10)
                     stream.sendall(("POST /cgi-bin/luci/filemgr/get_pool_info HTTP/1.1\r\nHost: n\r\n"
                                     "Connection: close\r\nContent-Type: application/json\r\n"
                                     f"Content-Length: {len(request)}\r\n\r\n").encode() + request)
                     # Let the standard parser handle framing before JSON decoding.
-                    with http.client.HTTPResponse(stream) as response:
+                    with _WebDavResponse(stream) as response:
                         response.begin()
                         if not 200 <= response.status < 300:
                             raise RuntimeError("get_pool_info 返回 HTTP %s" % response.status)
@@ -446,8 +459,14 @@ class SocatClient:
             # 没有完整的状态行就不能判断成败; 读响应失败的原因要带出来, 不能只留一个空状态
             raise RuntimeError("WebDAV 上传失败 %s: 没有收到状态行（%s）"
                                % (remote_path, failure or "服务器关闭了连接")) from failure
-        if " 20" not in status and " 201" not in status:
-            raise RuntimeError(f"WebDAV 上传失败 {remote_path}: {status}")
+        match = re.fullmatch(r"(HTTP/1\.[01]) ([0-9]{3})(?: [^\r\n]*)?", status)
+        if not match:
+            raise RuntimeError(f"WebDAV 上传失败 {remote_path}: 无效的 HTTP 状态行")
+        code = int(match[2])
+        if code not in (200, 201, 204):
+            # 不回显服务端提供的任意文本，避免诊断信息包含凭据。
+            reason = http.client.responses.get(code, "未知状态")
+            raise RuntimeError(f"WebDAV 上传失败 {remote_path}: {match[1]} {code} {reason}")
 
 
 def make_client(connection):
@@ -591,15 +610,26 @@ def _deploy_via_socat(plugin, connection, client, archive):
     home_stage = f"/home/u{connection.uid}{staging}"
     ready = f"MINAS_STAGE_OK_{attempt}"
     completion = f"MINAS_DEPLOY_OK_{attempt}"
+    cleaned = f"MINAS_CLEANUP_OK_{attempt}"
+
+    # socat 不返回远端退出码，每一步都需要本次操作的独立确认行。
+    def run_confirmed(script, marker, timeout):
+        output = client.run_command(script, timeout=timeout)
+        if marker not in output.splitlines():
+            raise RuntimeError(output[-500:] or "未收到完成标记")
+
     # WebDAV 以 u<uid> 身份写入；米家 UID 与系统 UID 不同，按用户名设置属主。
-    setup = client.run_command(
-        f"mkdir -p {shlex.quote(home_stage)} && "
-        f"chown u{connection.uid}:u{connection.uid} {shlex.quote(home_stage)} && "
-        f"chmod 755 {shlex.quote(home_stage)} && printf '\\n%s\\n' {ready}",
-        timeout=20)
-    if ready not in setup.splitlines():
-        raise RuntimeError(f"{plugin.plugin_id} 暂存目录准备未确认，已停止上传：{home_stage}\n{setup[-500:]}")
-    client.upload(archive, f"{staging}/{plugin.plugin_id}.zip")
+    setup = (f"mkdir -p {shlex.quote(home_stage)} && "
+             f"chown u{connection.uid}:u{connection.uid} {shlex.quote(home_stage)} && "
+             f"chmod 755 {shlex.quote(home_stage)} && printf '\\n%s\\n' {ready}")
+    try:
+        run_confirmed(setup, ready, timeout=20)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"{plugin.plugin_id} 暂存目录准备未确认，已停止上传（{home_stage}）：{exc}") from exc
+    try:
+        client.upload(archive, f"{staging}/{plugin.plugin_id}.zip")
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"{plugin.plugin_id} 上传失败，暂存目录为 {home_stage}：{exc}") from exc
     print(f"==> 已上传 {plugin.plugin_id}.zip（WebDAV 通道）")
     source = f"{home_stage}/package"
     entry = f"{source}/{plugin.script}"
@@ -612,12 +642,16 @@ def _deploy_via_socat(plugin, connection, client, archive):
               f"export PATH=$PATH:/usr/sbin:/sbin; "
               f"test -f {shlex.quote(entry)}; {install}; printf '\\n%s\\n' {completion}")
     print(f"==> 在 NAS 执行 {plugin.script}（socat 通道）")
-    output = client.run_command(script, timeout=180)
-    # socat does not propagate the remote shell's exit status.
-    if completion not in output.splitlines():
-        raise RuntimeError(f"{plugin.plugin_id} 部署失败，暂存目录为 {home_stage}\n{output[-500:]}")
+    try:
+        run_confirmed(script, completion, timeout=180)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"{plugin.plugin_id} 安装结果未确认，请先检查安装状态再重试。"
+                           f"暂存目录为 {home_stage}：{exc}") from exc
     print(f"✓ {plugin.name} 部署完成")
-    client.run_command(f"rm -rf {shlex.quote(home_stage)}", timeout=20)
+    try:
+        run_confirmed(f"rm -rf {shlex.quote(home_stage)} && printf '\\n%s\\n' {cleaned}", cleaned, timeout=20)
+    except (OSError, RuntimeError) as exc:
+        print(f"警告：{plugin.plugin_id} 已安装，暂存目录清理未确认（{home_stage}）：{exc}", file=sys.stderr)
 
 
 def main(argv=None, root=ROOT):
@@ -646,11 +680,13 @@ def main(argv=None, root=ROOT):
     try:
         selection = (args.select or "").strip().lower()
         explicit_id = None
-        if (args.pack_only and not args.list and selection not in ("a", "all", "n", "none")
+        if (not args.list and selection not in ("a", "all", "n", "none")
                 and re.fullmatch(r"[a-z][a-z0-9_-]*", selection)):
             explicit_id = selection
         plugins = discover_plugins(root, only=explicit_id)
-        if not plugins and explicit_id is None:
+        if not plugins:
+            if explicit_id is not None:
+                raise ValueError(f"无效选择：{explicit_id}")
             raise ValueError("未发现带 INFO 和 NAS 部署脚本的插件")
         if args.list:
             print("可部署插件：")

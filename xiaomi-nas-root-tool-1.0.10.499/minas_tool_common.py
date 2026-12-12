@@ -285,7 +285,8 @@ class Nas:
         """发一个 HTTP/1.1 请求，返回 (状态码, 正文)。连接层异常以 OSError 抛出。"""
         raw = socket.create_connection((self.ip, port), timeout=timeout)
         try:
-            sock = self.ctx.wrap_socket(raw, server_hostname=self.server_name)
+            # 让读取层区分 TLS 异常断开与正常 EOF，避免接受不确定长度的残缺响应。
+            sock = self.ctx.wrap_socket(raw, server_hostname=self.server_name, suppress_ragged_eofs=False)
         except Exception:
             raw.close()
             raise

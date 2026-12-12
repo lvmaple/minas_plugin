@@ -301,12 +301,14 @@ class SocatResponseTests(unittest.TestCase):
             self.assertEqual(self.client._webdav_password(), self.auth)
 
     def test_truncated_chunked_response_is_not_cached(self):
-        reply = ReplySocket(self.chunked([self.body])[:-5])
-        with patch.object(deploy.socket, 'create_connection', return_value=reply):
-            with self.assertRaises(RuntimeError):
-                self.client._webdav_password()
-        self.assertIsNone(self.client._webdav_auth)
-        self.assertTrue(reply.closed)
+        for tail in (b'', b'0\r\n', b'0\r\nX-Fixture: partial', b'0\r\nX-Fixture: done\r\n'):
+            reply = ReplySocket(self.chunked([self.body])[:-5] + tail)
+            with self.subTest(tail=tail), patch.object(deploy.socket, 'create_connection', return_value=reply):
+                with self.assertRaisesRegex(RuntimeError, 'IncompleteRead'):
+                    self.client._webdav_password()
+                self.assertIsNone(self.client._webdav_auth)
+                self.assertTrue(reply.closed)
+        self.verify_response(self.chunked([self.body]))
 
     def failure(self, action):
         """The text main() prints for the failure: it is all the user ever sees of the cause."""
@@ -370,12 +372,21 @@ class SocatResponseTests(unittest.TestCase):
         return reply
 
     def test_upload_is_judged_by_the_status_line(self):
-        for answer in (b'HTTP/1.1 201 Created\r\n\r\n', b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n'):
+        for answer in (b'HTTP/1.1 201 Created\r\n\r\n', b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n',
+                       b'HTTP/1.0 204 No Content\r\n\r\n'):
             with self.subTest(answer=answer):
                 reply = self.upload(ReplySocket(answer))
                 self.assertTrue(reply.sent.startswith(b'PUT /pool0/data/.deploy_staging-fixture/plugin.zip HTTP/1.1\r\n'))
                 self.assertIn(b'Authorization: Basic already-fetched\r\nContent-Length: 11\r\n\r\nfixture zip',
                               reply.sent)
+
+    def test_upload_requires_a_confirmed_put_status_and_hides_raw_text(self):
+        for line in (b'HTTP/1.1 500 Failed in 20s', b'HTTP/1.1 202 Accepted', b'HTTP/1.1 207 Multi-Status',
+                     b'HTTP/1.1 2010 invalid', b'private-name 201', b'HTTP/1.1 409 private-password'):
+            with self.subTest(line=line):
+                message = self.failure(lambda: self.upload(ReplySocket(line + b'\r\n\r\n')))
+                self.assertIn('WebDAV 上传失败', message)
+                self.assertNotIn('private-', message)
 
     def test_upload_failure_before_the_status_line_reports_the_cause(self):
         remote = '/pool0/data/.deploy_staging-fixture/plugin.zip'
@@ -394,12 +405,12 @@ class SocatResponseTests(unittest.TestCase):
     def test_upload_failure_keeps_the_verdict_once_the_status_line_arrived(self):
         reset = ConnectionResetError(104, 'reset by peer')
         self.upload(BrokenSocket(b'HTTP/1.1 201 Created\r\n\r\n', reset))
-        for status in (b'HTTP/1.1 500 Server Error\r\n\r\n', b'HTTP/1.1 409 Conflict\r\n'):
+        for status, expected in ((b'HTTP/1.1 500 Server Error\r\n\r\n', 'HTTP/1.1 500 Internal Server Error'),
+                                 (b'HTTP/1.1 409 Conflict\r\n', 'HTTP/1.1 409 Conflict')):
             with self.subTest(status=status):
                 reply = BrokenSocket(status, reset)
                 message = self.failure(lambda: self.upload(reply))
-                self.assertIn('WebDAV 上传失败 /pool0/data/.deploy_staging-fixture/plugin.zip: %s'
-                              % status.split(b'\r\n')[0].decode(), message)
+                self.assertIn('WebDAV 上传失败 /pool0/data/.deploy_staging-fixture/plugin.zip: ' + expected, message)
                 self.assertTrue(reply.closed)
         message = self.failure(lambda: self.upload(ReplySocket(b'HTTP/1.1 20')))
         self.assertIn('没有收到状态行', message)
@@ -433,8 +444,23 @@ class SocatUploadOverTlsTests(unittest.TestCase):
             for ending in (tls_fixture.clean, tls_fixture.abrupt):
                 with self.subTest(answer=answer, ending=ending.__name__):
                     self.upload(answer, ending)
-        with self.assertRaisesRegex(RuntimeError, 'WebDAV 上传失败 %s: HTTP/1.1 500 Server Error' % self.REMOTE):
+        with self.assertRaisesRegex(RuntimeError, 'WebDAV 上传失败 %s: HTTP/1.1 500' % self.REMOTE):
             self.upload(b'HTTP/1.1 500 Server Error\r\n\r\n', tls_fixture.abrupt)
+
+    def test_only_close_delimited_credentials_require_a_clean_tls_close(self):
+        body = b'{"data":{"webDAV":{"username":"user","password":"fixture"}}}'
+        answer = b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n' + body
+        self.client._webdav_auth = None
+        with self.pki.serving('0', tls_fixture.answering(answer, tls_fixture.abrupt)):
+            with self.assertRaisesRegex(RuntimeError, 'get_pool_info'):
+                self.client._webdav_password()
+            self.assertIsNone(self.client._webdav_auth)
+        fixed = b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body
+        chunked = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n' % (len(body), body)
+        for reply, ending in ((answer, tls_fixture.clean), (fixed, tls_fixture.abrupt), (chunked, tls_fixture.abrupt)):
+            self.client._webdav_auth = None
+            with self.subTest(reply=reply[:32]), self.pki.serving('0', tls_fixture.answering(reply, ending)):
+                self.assertEqual(self.client._webdav_password(), 'Basic ' + base64.b64encode(b'user:fixture').decode())
 
     def test_lost_answer_is_reported_with_its_cause(self):
         for ending in (tls_fixture.abrupt, tls_fixture.reset):
@@ -459,7 +485,8 @@ class SocatStagingTests(unittest.TestCase):
         self.mark = f'MINAS_DEPLOY_OK_{self.attempt}'
         self.stage = f'/home/u1234/pool0/data/.deploy_staging-motrix-{self.attempt}'
         self.ready = f'MINAS_STAGE_OK_{self.attempt}'
-        self.client.run_command.side_effect = [self.ready, self.mark, '']
+        self.cleaned = f'MINAS_CLEANUP_OK_{self.attempt}'
+        self.client.run_command.side_effect = [self.ready, self.mark, self.cleaned]
 
     def test_user_ownership_and_directory_mode_are_set_before_upload(self):
         with redirect_stdout(io.StringIO()):
@@ -476,13 +503,65 @@ class SocatStagingTests(unittest.TestCase):
         self.assertTrue(install.startswith('set -eu; '))
         self.assertTrue(install.endswith(f"/bin/sh {self.stage}/package/deploy/deploy.sh 1234 nas.example.test; "
                                          f"printf '\\n%s\\n' {self.mark}"))
-        self.assertEqual(self.client.run_command.call_args.args[0], f'rm -rf {self.stage}')
+        cleanup = self.client.run_command.call_args.args[0]
+        self.assertTrue(cleanup.startswith(f'rm -rf {self.stage} && '))
+        self.assertIn(self.cleaned, cleanup)
 
     def test_setup_failure_stops_before_upload(self):
         self.client.run_command.side_effect = RuntimeError('fixture permission failure')
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, 'motrix.*暂存.*fixture permission failure') as error:
             deploy._deploy_via_socat(self.plugin, self.connection, self.client, Path('fixture.zip'))
+        self.assertIn(self.stage, str(error.exception))
         self.client.upload.assert_not_called()
+
+    def test_upload_error_keeps_the_stage_and_stops_before_install(self):
+        self.client.upload.side_effect = OSError('connection lost')
+        with self.assertRaisesRegex(RuntimeError, 'motrix.*上传.*connection lost') as error:
+            deploy._deploy_via_socat(self.plugin, self.connection, self.client, Path('fixture.zip'))
+        self.assertIn(self.stage, str(error.exception))
+        self.client.run_command.assert_called_once()
+
+    def run_batch(self, replies, expected):
+        self.client.run_command.side_effect = replies
+        config = {'host': 'nas.example.test', 'uid': '1234'}
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(deploy, 'read_config', return_value=config), \
+                patch.object(deploy, 'make_client', return_value=self.client), \
+                patch.object(deploy, 'package_plugin', return_value=1), \
+                patch.object(deploy, 'fix_text_crlf', return_value=0), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(deploy.main(['--select', 'motrix,sysmon']), expected, err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def test_install_timeout_stops_without_cleanup_or_retry(self):
+        out, err = self.run_batch([self.ready, RuntimeError('通道超时')], 1)
+        self.assertNotIn('部署完成', out)
+        self.assertIn(self.stage, err)
+        self.assertRegex(err, 'motrix.*安装.*未确认.*通道超时')
+        self.client.upload.assert_called_once()
+        self.assertEqual(self.client.run_command.call_count, 2)
+
+    def test_cleanup_timeout_warns_and_continues_batch(self):
+        out, err = self.run_batch([
+            self.ready, self.mark, RuntimeError('通道超时'),
+            f'MINAS_STAGE_OK_{self.retry}', f'MINAS_DEPLOY_OK_{self.retry}', f'MINAS_CLEANUP_OK_{self.retry}',
+        ], 0)
+        self.assertEqual(out.count('部署完成'), 2)
+        self.assertEqual(err.count('警告'), 1)
+        self.assertRegex(err, '警告.*motrix.*已安装.*清理.*通道超时')
+        self.assertIn(self.stage, err)
+        self.assertEqual(self.client.upload.call_count, 2)
+
+    def test_unconfirmed_cleanup_does_not_mask_second_install_failure(self):
+        out, err = self.run_batch([
+            self.ready, self.mark, f'echo {self.cleaned}',
+            f'MINAS_STAGE_OK_{self.retry}', 'fixture install failed',
+        ], 1)
+        self.assertEqual(out.count('部署完成'), 1)
+        self.assertRegex(err, '警告.*motrix.*已安装.*清理')
+        self.assertIn('sysmon', err)
+        self.assertIn('fixture install failed', err)
+        self.assertEqual(self.client.run_command.call_count, 5)
 
     def test_unconfirmed_stage_stops_before_upload(self):
         self.client.run_command.side_effect = [f'mkdir: permission denied\nMINAS_STAGE_OK_{self.retry}']
@@ -503,7 +582,8 @@ class SocatStagingTests(unittest.TestCase):
     def test_nonexact_marker_fails_and_retry_uses_its_own_stage(self):
         self.client.run_command.side_effect = [
             self.ready, f'Motrix ready {self.mark}\nfixture install failed',
-            f'MINAS_STAGE_OK_{self.retry}', f'install output\nMINAS_DEPLOY_OK_{self.retry}\n', '',
+            f'MINAS_STAGE_OK_{self.retry}', f'install output\nMINAS_DEPLOY_OK_{self.retry}\n',
+            f'MINAS_CLEANUP_OK_{self.retry}',
         ]
 
         with redirect_stdout(io.StringIO()):
@@ -516,7 +596,9 @@ class SocatStagingTests(unittest.TestCase):
                                    for attempt in (self.attempt, self.retry)])
         cleanups = [call.args[0] for call in self.client.run_command.call_args_list
                     if call.args[0].startswith('rm -rf ')]
-        self.assertEqual(cleanups, [f'rm -rf /home/u1234/pool0/data/.deploy_staging-motrix-{self.retry}'])
+        self.assertEqual(len(cleanups), 1)
+        self.assertTrue(cleanups[0].startswith(
+            f'rm -rf /home/u1234/pool0/data/.deploy_staging-motrix-{self.retry} && '))
 
 
 if __name__ == '__main__':
