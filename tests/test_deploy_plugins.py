@@ -13,6 +13,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import tls_fixture
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy-plugins.py"
 spec = importlib.util.spec_from_file_location("deploy_plugins", SCRIPT)
@@ -184,6 +185,20 @@ class DeployPluginsTests(unittest.TestCase):
         self.assertEqual(connection, deploy.Connection(
             "nas.local", "123", "root", 2222, None, "native"))
 
+    def test_example_config_works_once_host_and_uid_are_filled(self):
+        """The README tells a new user to copy deploy-config.example.json: it must parse, and its untouched
+        defaults must build an SSH client (a blank ssh_key means the SSH default configuration)."""
+        config = json.loads((deploy.ROOT / 'deploy-config.example.json').read_text(encoding='utf-8'))
+        args = Namespace(host=None, uid=None, ssh_key=None, user=None,
+                         port=None, transport=None, channel=None,
+                         shell_port=None, cert_dir=None)
+        with patch("builtins.input", side_effect=AssertionError('unexpected prompt')), \
+                patch.object(deploy.shutil, 'which', return_value=None):
+            connection = deploy.make_connection(args, dict(config, host='nas.local', uid='123'))
+            self.assertIsNone(connection.ssh_key)
+            self.assertEqual((connection.user, connection.port, connection.shell_port), ('root', 22, 2323))
+            deploy.SshClient(connection)
+
     def test_none_option_checks_ssh_but_never_uploads(self):
         with patch.object(deploy.SshClient, "check_connection") as check, \
              patch.object(deploy, "deploy_plugin") as install:
@@ -238,6 +253,7 @@ class SocatTlsTests(unittest.TestCase):
             def __init__(self, *args):
                 self.verify_mode = ssl.CERT_REQUIRED
                 self.check_hostname = True
+                self.verify_flags = ssl.VERIFY_X509_TRUSTED_FIRST | ssl.VERIFY_X509_STRICT   # the 3.13+ default
                 self.load_cert_chain = MagicMock()
 
             def wrap_socket(self, raw, server_hostname):
@@ -274,6 +290,7 @@ class SocatTlsTests(unittest.TestCase):
         self.assertTrue(all(mode == ssl.CERT_REQUIRED and not hostname for mode, hostname, _ in self.handshakes))
         self.assertTrue(client.ctx.check_hostname)
         self.assertEqual(client.ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(client.ctx.verify_flags, ssl.VERIFY_X509_TRUSTED_FIRST)   # only strict is dropped
         self.context_factory.assert_called_once_with(cafile=str(self.cert_dir / 'ca_chain.pem'))
         self.verified.load_cert_chain.assert_called_once_with(
             str(self.cert_dir / '123_test_cert.pem'), str(self.cert_dir / '123_test_private_key.pem'))
@@ -305,8 +322,10 @@ class SocatTlsIntegrationTests(unittest.TestCase):
             subprocess.run(['openssl', *args], cwd=self.root, check=True,
                            capture_output=True, timeout=15)
 
+        # Xiaomi's CA declares CA:TRUE without the critical flag; the OpenSSL default would mark it critical.
         openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                '-subj', '/CN=Deployment-Test-CA', '-keyout', 'ca.key', '-out', 'ca_chain.pem')
+                '-subj', '/CN=Deployment-Test-CA', '-keyout', 'ca.key', '-out', 'ca_chain.pem',
+                '-addext', 'basicConstraints=CA:TRUE')
         for name, cn, usage in [('server', 'nas.123.server.2', 'serverAuth'),
                                 ('123_test', 'nas.123.client.1', 'clientAuth')]:
             openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + cn,
@@ -364,8 +383,10 @@ class SocatTlsIntegrationTests(unittest.TestCase):
         address = self.server()
         connect = socket.create_connection
         connection = deploy.Connection('nas.example.test', '123', 'root', 22, None, 'native', 'socat')
+        # Python 3.13+ verifies strictly by default; emulate it so the test guards the fix on older interpreters too
         with patch.object(deploy, 'find_cert_dir', return_value=self.root), \
-                patch.object(deploy.socket, 'create_connection', side_effect=lambda *a, **kw: connect(address, timeout=3)):
+                patch.object(deploy.socket, 'create_connection', side_effect=lambda *a, **kw: connect(address, timeout=3)), \
+                patch.object(ssl, 'create_default_context', tls_fixture.python_313_context):
             client = deploy.SocatClient(connection)
         self.assertEqual(client.server_cn, 'nas.123.server.2')
         self.assertTrue(client.ctx.check_hostname)

@@ -1,4 +1,4 @@
-# sysmon 打包 & 上传到小米 NAS（Windows PowerShell）
+﻿# sysmon 打包 & 上传到小米 NAS（Windows PowerShell）
 # 用法：
 #   .\package-and-upload.ps1 -NasIp <NAS_IP> -Uid <NAS_UID>
 #   .\package-and-upload.ps1 -NasIp <NAS_IP> -Uid <NAS_UID> -User root -OnlyPack

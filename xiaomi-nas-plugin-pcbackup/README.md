@@ -120,15 +120,14 @@ xiaomi-nas-plugin-pcbackup/
 
 ### 前置条件
 
-- NAS 已开启 SSH，Windows 可 `ssh root@<NAS_IP>` 免密登录（工程里
-  `xiaomi-storage-minas-tool` 有开 SSH 的脚本）
-- 真机 UID：<NAS_UID> / IP：<NAS_IP>（可在命令行参数覆盖）
+- 脚本的上传和部署两步依赖 `scp` 和 `ssh` 远程执行，这在小米 NAS 固件上不可用：实测 1.0.10.499 的 dropbear 只能认证，`ssh NAS "命令"` 不执行命令，`scp` 两种模式都失败；1.0.9.462 的[技术复盘](../xiaomi-nas-root-tool-1.0.9.462/技术复盘.md)记录的是同一个问题。部署请用下文的统一部署工具（socat 通道）；只用 `-OnlyPack` 在本地打包不受影响
+- NAS 的 IP 与米家数字 UID：脚本没有默认值，部署时用 `-NasIp` 和 `-Uid` 传入
 
 ### 一键部署（Windows PowerShell）
 
 ```powershell
 cd <PROJECT_DIR>\xiaomi-nas-plugin-pcbackup\deploy
-.\package-and-upload.ps1                    # 默认 <NAS_IP> / uid <NAS_UID>
+.\package-and-upload.ps1 -NasIp <NAS_IP> -Uid <NAS_UID> -User root
 ```
 
 ### 手动部署

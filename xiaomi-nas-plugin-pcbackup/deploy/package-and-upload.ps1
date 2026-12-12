@@ -1,4 +1,4 @@
-# pcbackup 打包 & 上传到小米 NAS（Windows PowerShell）
+﻿# pcbackup 打包 & 上传到小米 NAS（Windows PowerShell）
 # 用法：
 #   .\package-and-upload.ps1 -NasIp <NAS_IP> -Uid <NAS_UID> -User root
 #   .\package-and-upload.ps1 -OnlyPack            # 仅打包不上传

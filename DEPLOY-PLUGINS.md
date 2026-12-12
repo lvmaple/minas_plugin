@@ -15,13 +15,13 @@ socat 初始化时通过本地 CA 校验 TLS 证书链，再从服务端证书�
 
 ## 配置
 
-可将 `deploy-config.example.json` 复制为 `deploy-config.json` 并填写：
+可将 `deploy-config.example.json` 复制为 `deploy-config.json`，内容与下面一致：
 
 ```json
 {
-  "host": "NAS 的 IP 或主机名",
-  "uid": "米家用户数字 UID，不带 u",
-  "ssh_key": "SSH 私钥绝对路径；留空使用 SSH 默认配置（ssh 通道）",
+  "host": "",
+  "uid": "",
+  "ssh_key": "",
   "user": "root",
   "port": 22,
   "transport": "auto",
@@ -30,6 +30,8 @@ socat 初始化时通过本地 CA 校验 TLS 证书链，再从服务端证书�
   "cert_dir": ""
 }
 ```
+
+`host` 填 NAS 的 IP 或主机名，`uid` 填米家用户数字 UID（不带 `u`）；这两项留空时，脚本运行时会交互询问。`ssh_key` 填 SSH 私钥文件的绝对路径（不是密钥内容），留空使用 SSH 默认配置。其余字段保持默认即可。字段值会原样传给脚本，不要把说明文字写进值里。
 
 `deploy-config.json` 已被 Git 忽略。新增字段：`channel`（ssh/socat/auto）、`shell_port`（socat root shell 端口）、`cert_dir`（socat 通道的 mTLS 证书目录）。ssh 通道的 `transport`/`ssh_key` 语义不变：Windows 上 `auto` 优先使用 WSL 中的 `ssh` 和 `scp`；首次连接新 NAS 时应先手动确认主机密钥。
 

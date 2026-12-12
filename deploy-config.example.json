@@ -1,7 +1,7 @@
 {
   "host": "",
   "uid": "",
-  "ssh_key": "SSH 绉侀挜鏂囦欢鐨勮矾寰勶紙涓嶆槸瀵嗛挜鍐呭锛夛紱鐣欑┖浣跨敤 SSH 榛樿閰嶇疆锛堜粎 ssh 閫氶亾锛?,
+  "ssh_key": "",
   "user": "root",
   "port": 22,
   "transport": "auto",

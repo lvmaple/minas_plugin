@@ -284,6 +284,10 @@ class SocatClient:
         # server name through a CA-verified handshake, then enable name checks
         # for all subsequent connections. Do not fall back after TLS failure.
         self.ctx = ssl.create_default_context(cafile=str(self.ca))
+        # Python 3.13+ enables VERIFY_X509_STRICT by default and Xiaomi's CA chain fails its
+        # RFC 5280 consistency checks. Drop only that layer: chain signatures, validity and
+        # host name checks keep their default strength.
+        self.ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
         self.ctx.load_cert_chain(str(self.cert), str(self.key))
         # 探测握手期间关闭主机名匹配（仅此一次），正式连接恢复全量校验
         self.ctx.check_hostname = False
@@ -377,14 +381,18 @@ class SocatClient:
                     with http.client.HTTPResponse(stream) as response:
                         response.begin()
                         if not 200 <= response.status < 300:
-                            raise ValueError("HTTP %s" % response.status)
+                            raise RuntimeError("get_pool_info 返回 HTTP %s" % response.status)
                         body = json.load(response)
 
             webdav = body["data"]["webDAV"]
             cred = f"{webdav['username']}:{webdav['password']}"
             self._webdav_auth = "Basic " + base64.b64encode(cred.encode()).decode()
+        except RuntimeError:
+            raise
         except Exception as exc:
-            raise RuntimeError("get_pool_info 获取 WebDAV 凭据失败") from exc
+            # main 只打印异常文本, 不打印 __cause__: 失败原因必须写进消息里
+            raise RuntimeError("get_pool_info 获取 WebDAV 凭据失败：%s: %s"
+                               % (type(exc).__name__, exc)) from exc
         return self._webdav_auth
 
     def upload(self, local_path, remote_path):
@@ -397,18 +405,26 @@ class SocatClient:
                    f"Authorization: {auth}\r\nContent-Length: {len(data)}\r\n\r\n"
                    ).encode() + data)
         chunks = []
+        failure = None
         s.settimeout(60)
-        while True:
-            try:
-                data_part = s.recv(65536)
-            except Exception:
-                break
-            if not data_part:
-                break
-            chunks.append(data_part)
-        s.close()
+        try:
+            while True:
+                try:
+                    data_part = s.recv(65536)
+                except OSError as error:
+                    failure = error
+                    break
+                if not data_part:
+                    break
+                chunks.append(data_part)
+        finally:
+            s.close()
         response = b"".join(chunks).decode("utf-8", "replace")
-        status = response.split("\r\n")[0] if "\r\n" in response else response
+        status = response.split("\r\n", 1)[0]
+        if "\r\n" not in response:
+            # 没有完整的状态行就不能判断成败; 读响应失败的原因要带出来, 不能只留一个空状态
+            raise RuntimeError("WebDAV 上传失败 %s: 没有收到状态行（%s）"
+                               % (remote_path, failure or "服务器关闭了连接")) from failure
         if " 20" not in status and " 201" not in status:
             raise RuntimeError(f"WebDAV 上传失败 {remote_path}: {status}")
 

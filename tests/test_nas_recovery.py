@@ -1,6 +1,8 @@
 """Offline exercises of the shared storage-pool recovery policy."""
+import io
 import json
 import os
+from contextlib import redirect_stderr
 from pathlib import Path
 import runpy
 import stat
@@ -870,6 +872,31 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(event.readlink(), dest / 'pool-event.sh')
             self.assertEqual(M['read_config'](dest / 'config.json'), ('1234', frozenset(PLUGINS)))
             self.assertIn('mounted', (dest / 'pool-event.sh').read_text())
+
+
+class RecoveryCliTests(unittest.TestCase):
+    """main() is run from a timer at boot: its one stderr line is all the diagnosis there is."""
+
+    def run_main(self, text):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / 'config.json'
+            config.write_text(text, encoding='utf-8')
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                code = M['main'](['--config', str(config)])
+            return code, stderr.getvalue()
+
+    def test_invalid_config_error_says_what_is_wrong_with_it(self):
+        code, stderr = self.run_main(json.dumps({'uid': '12a', 'plugins': ['sysmon']}))
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.strip(),
+                         'Recovery not applied: ValueError: uid must be a nonzero NAS user number')
+
+    def test_unparsable_config_error_reports_where_parsing_failed(self):
+        code, stderr = self.run_main('{"uid": "1234", "plugins": [')
+        self.assertEqual(code, 1)
+        self.assertIn('Recovery not applied: JSONDecodeError: Expecting', stderr)
+        self.assertIn('char', stderr)
 
 
 if __name__ == '__main__':

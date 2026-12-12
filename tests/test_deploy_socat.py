@@ -9,12 +9,16 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+
+import tls_fixture
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'deploy-plugins.py'
@@ -175,6 +179,19 @@ class ReplySocket:
         return io.BufferedReader(FragmentedReader(self.data, self.fragment))
 
 
+class BrokenSocket(ReplySocket):
+    """recv() returns the scripted bytes, then raises `failure` instead of reporting a clean close."""
+
+    def __init__(self, data, failure):
+        super().__init__(data)
+        self.failure = failure
+
+    def recv(self, size):
+        if self.offset >= len(self.data):
+            raise self.failure
+        return super().recv(size)
+
+
 class SocatResponseTests(unittest.TestCase):
     def setUp(self):
         self.client = deploy.SocatClient.__new__(deploy.SocatClient)
@@ -185,6 +202,10 @@ class SocatResponseTests(unittest.TestCase):
         self.body = json.dumps({'data': {'webDAV': {'username': 'fixture用户', 'password': 'fixture密码'}}},
                                ensure_ascii=False).encode()
         self.auth = 'Basic ' + base64.b64encode('fixture用户:fixture密码'.encode()).decode()
+        folder = tempfile.TemporaryDirectory(prefix='socat-upload-test-')
+        self.addCleanup(folder.cleanup)
+        self.local = Path(folder.name) / 'plugin.zip'
+        self.local.write_bytes(b'fixture zip')
 
     def plain(self, status=200, length=True):
         headers = ('Content-Length: %d\r\n' % len(self.body)).encode() if length else b''
@@ -243,6 +264,123 @@ class SocatResponseTests(unittest.TestCase):
                 self.client._webdav_password()
         self.assertIsNone(self.client._webdav_auth)
         self.assertTrue(reply.closed)
+
+    def failure(self, action):
+        """The text main() prints for the failure: it is all the user ever sees of the cause."""
+        with self.assertRaises(RuntimeError) as caught:
+            action()
+        return str(caught.exception)
+
+    def test_credentials_failure_names_its_cause(self):
+        body = json.dumps({'code': 0, 'data': {}}).encode()
+        cases = [
+            (b'HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n', 'get_pool_info 返回 HTTP 500'),
+            ('HTTP/1.1 200 OK\r\n\r\n<html>login</html>'.encode(),
+             'get_pool_info 获取 WebDAV 凭据失败：JSONDecodeError'),
+            (b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body,
+             "get_pool_info 获取 WebDAV 凭据失败：KeyError: 'webDAV'"),
+            (self.chunked([self.body])[:-5], 'get_pool_info 获取 WebDAV 凭据失败：IncompleteRead'),
+        ]
+        for answer, expected in cases:
+            with self.subTest(expected=expected):
+                reply = ReplySocket(answer)
+                with patch.object(deploy.socket, 'create_connection', return_value=reply):
+                    message = self.failure(self.client._webdav_password)
+                self.assertIn(expected, message)
+                self.assertTrue(reply.closed)
+                self.assertIsNone(self.client._webdav_auth)
+
+    def test_connection_failure_while_fetching_credentials_names_its_cause(self):
+        def refuse(raw, **_kwargs):
+            raise OSError('connection refused')
+
+        self.client.ctx = SimpleNamespace(wrap_socket=refuse)
+        with patch.object(deploy.socket, 'create_connection', return_value=ReplySocket(b'')):
+            message = self.failure(self.client._webdav_password)
+        self.assertIn('get_pool_info 获取 WebDAV 凭据失败：OSError: connection refused', message)
+
+    def upload(self, reply, remote='/pool0/data/.deploy_staging-fixture/plugin.zip'):
+        self.client._webdav_auth = 'Basic already-fetched'
+        with patch.object(deploy.socket, 'create_connection', return_value=reply) as connect:
+            self.client.upload(self.local, remote)
+        connect.assert_called_once_with(('nas.example.test', 5000), timeout=60)
+        self.assertTrue(reply.closed)
+        return reply
+
+    def test_upload_is_judged_by_the_status_line(self):
+        for answer in (b'HTTP/1.1 201 Created\r\n\r\n', b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n'):
+            with self.subTest(answer=answer):
+                reply = self.upload(ReplySocket(answer))
+                self.assertTrue(reply.sent.startswith(b'PUT /pool0/data/.deploy_staging-fixture/plugin.zip HTTP/1.1\r\n'))
+                self.assertIn(b'Authorization: Basic already-fetched\r\nContent-Length: 11\r\n\r\nfixture zip',
+                              reply.sent)
+
+    def test_upload_failure_before_the_status_line_reports_the_cause(self):
+        remote = '/pool0/data/.deploy_staging-fixture/plugin.zip'
+        failures = [socket.timeout('timed out'), ConnectionResetError(104, 'reset by peer'),
+                    ssl.SSLError('unexpected eof while reading')]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                reply = BrokenSocket(b'', failure)
+                message = self.failure(lambda: self.upload(reply))
+                self.assertIn('WebDAV 上传失败 %s: 没有收到状态行' % remote, message)
+                self.assertIn(str(failure), message)
+        reply = ReplySocket(b'')
+        message = self.failure(lambda: self.upload(reply))
+        self.assertIn('没有收到状态行（服务器关闭了连接）', message)
+
+    def test_upload_failure_keeps_the_verdict_once_the_status_line_arrived(self):
+        reset = ConnectionResetError(104, 'reset by peer')
+        self.upload(BrokenSocket(b'HTTP/1.1 201 Created\r\n\r\n', reset))
+        for status in (b'HTTP/1.1 500 Server Error\r\n\r\n', b'HTTP/1.1 409 Conflict\r\n'):
+            with self.subTest(status=status):
+                reply = BrokenSocket(status, reset)
+                message = self.failure(lambda: self.upload(reply))
+                self.assertIn('WebDAV 上传失败 /pool0/data/.deploy_staging-fixture/plugin.zip: %s'
+                              % status.split(b'\r\n')[0].decode(), message)
+                self.assertTrue(reply.closed)
+        message = self.failure(lambda: self.upload(ReplySocket(b'HTTP/1.1 20')))
+        self.assertIn('没有收到状态行', message)
+
+
+@unittest.skipUnless(tls_fixture.OPENSSL, "OpenSSL generates temporary test certificates")
+class SocatUploadOverTlsTests(unittest.TestCase):
+    """upload() against the loopback mTLS server of tls_fixture, ended the ways a server can end
+    a connection: the status line decides, and a lost answer is reported with its cause."""
+
+    REMOTE = '/pool0/data/.deploy_staging-fixture/plugin.zip'
+
+    def setUp(self):
+        self.pki = tls_fixture.XiaomiStylePki()
+        self.addCleanup(self.pki.cleanup)
+        folder = tempfile.TemporaryDirectory(prefix='socat-upload-tls-')
+        self.addCleanup(folder.cleanup)
+        self.local = Path(folder.name) / 'plugin.zip'
+        self.local.write_bytes(b'fixture zip' * 400)
+        with self.pki.serving('0'):            # the certificate probe every SocatClient starts with
+            connection = SimpleNamespace(host='nas.example.test', uid='90000123', cert_dir=str(self.pki.cert_dir))
+            self.client = deploy.SocatClient(connection)
+        self.client._webdav_auth = 'Basic already-fetched'
+
+    def upload(self, answer, ending):
+        with self.pki.serving('0', tls_fixture.answering(answer, ending)):
+            self.client.upload(self.local, self.REMOTE)
+
+    def test_status_line_decides_however_the_peer_closes(self):
+        for answer in (b'HTTP/1.1 201 Created\r\n\r\n', b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n'):
+            for ending in (tls_fixture.clean, tls_fixture.abrupt):
+                with self.subTest(answer=answer, ending=ending.__name__):
+                    self.upload(answer, ending)
+        with self.assertRaisesRegex(RuntimeError, 'WebDAV 上传失败 %s: HTTP/1.1 500 Server Error' % self.REMOTE):
+            self.upload(b'HTTP/1.1 500 Server Error\r\n\r\n', tls_fixture.abrupt)
+
+    def test_lost_answer_is_reported_with_its_cause(self):
+        for ending in (tls_fixture.abrupt, tls_fixture.reset):
+            for answer in (b'', b'HTTP/1.1 20'):
+                with self.subTest(ending=ending.__name__, answer=answer):
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.upload(answer, ending)
+                    self.assertIn('WebDAV 上传失败 %s: 没有收到状态行' % self.REMOTE, str(caught.exception))
 
 
 class SocatStagingTests(unittest.TestCase):

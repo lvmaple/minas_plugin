@@ -701,7 +701,7 @@ def main(argv=None):
                 os.umask(old_umask)
         return 0
     except (OSError, ValueError, AttributeError) as exc:
-        print(f'Recovery not applied: {type(exc).__name__}', file=sys.stderr)
+        print(f'Recovery not applied: {type(exc).__name__}: {exc}', file=sys.stderr)
         return 1
 
 
