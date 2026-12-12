@@ -1,27 +1,33 @@
 # 小米 NAS 插件统一部署入口
 
-在仓库根目录运行 `python deploy-plugins.py`。脚本会读取本地配置，或询问 NAS 地址、米家用户数字 UID 等信息；验证连接通道可用且 NAS 端拥有 root 权限后，列出可部署插件。输入编号或插件 ID 部署一个插件，输入逗号分隔的多个编号部署多个，输入 `a` 部署全部，输入 `0` 则不部署任何插件。
+在仓库根目录运行 `python -X utf8 deploy-plugins.py`。工具读取配置并检查连接，随后列出可部署的插件。可以输入编号或插件 ID，多个选项用逗号分隔。输入 `a` 部署全部，输入 `0` 退出。
 
-## 连接通道（固件 1.0.9.462 起支持双通道）
+四个插件的 `deploy/package-and-upload.ps1` 都会自动选中各自的插件。使用这些脚本时，请保留仓库根目录的 `deploy-plugin-common.ps1` 和 `deploy-plugins.py`。两种入口都需要 Python 3.10 或更新版本。PowerShell 优先使用 `python`，找不到时使用 `python3`，执行失败不会换解释器重试。Linux 和 macOS 若只提供 `python3`，请用它代替下方 Python 命令中的 `python`。
 
-| 通道 | 用法 | 说明 |
-|---|---|---|
-| **socat**（推荐） | `--channel socat` | 经 root shell TCP 通道（默认 2323 端口）执行命令 + WebDAV（mTLS 证书，端口 5000）上传。**对固件 dropbear exec bug 免疫**——SSH 认证能过但命令无输出时，此通道依然可用 |
-| ssh | `--channel ssh` | 传统 scp+ssh。要求 NAS 端 SSH exec 正常 |
+PowerShell 用 `-File` 独立运行时保留 Python 的退出码，父脚本用 `&` 调用时可用 `try/catch` 捕获失败。用 `2>&1` 收集日志时，已安装插件的暂存目录清理警告会进入日志，脚本仍按安装结果返回。
 
-`--channel auto`（默认）：Windows 上选 socat，其他平台选 ssh。socat 通道前置条件：NAS 上已开启 socat root shell（2323 端口，开启方式见工具包 `xiaomi-nas-root-tool-1.0.9.462/` 内文档）；本机存在桌面端生成的 mTLS 客户端证书（`minasCert` 目录，自动搜索，可用 `--cert-dir` 指定）。
+## 连接通道
+
+**所有平台默认使用 `socat`。** 工具先读取命令行中的通道选项，再查找配置文件的 `channel`。缺省或取值为 `auto` 时使用 `socat`，即使没有配置文件也一样。只有显式指定 `ssh` 才会走 SSH。连接或证书检查失败后停止，不会自动切换通道。
+
+| 通道 | Python 参数 | PowerShell 参数 | 部署前提 |
+|---|---|---|---|
+| `socat` | `--channel socat` | `-Channel socat` | 已有受信任的 NAS 管理通道、管理员权限、桌面端生成的 mTLS 客户端证书和可用的 WebDAV 上传服务。本机需要 Bash、`timeout` 和 `nc`，Windows 需在 WSL 中提供这三个工具 |
+| `ssh` | `--channel ssh` | `-Channel ssh` | 显式选择，且 NAS 支持 SSH 远程执行和 SCP 上传。本机需有可用的 `ssh`、`scp` 和已配置的非交互式认证 |
+
+原厂固件 1.0.9.462 和 1.0.10.499 上曾出现 SSH 认证成功、远程命令与 SCP 仍不可用的情况。请勿仅凭能登录就选择 SSH。
 
 socat 初始化时通过本地 CA 校验 TLS 证书链，再从服务端证书读取当前名称；仅这次探测关闭主机名匹配，正式连接同时校验证书链和主机名（固件升级会轮换设备证书 CN 的序列号，客户端证书与服务端证书的末段可能不一致，因此不能静默猜测客户端证书中的名称）。证书不可信或连接失败会明确报错。该探测不上传或安装插件；新固件（1.0.10.499+）nginx 对 LuCI 响应的 chunked 编码由标准 HTTP 解析器处理，通道已在 1.0.10.499 真机验证。若桌面端 App 在升级后报证书错误，重新登录刷新本地证书即可。
 
 ## 配置
 
-可将 `deploy-config.example.json` 复制为 `deploy-config.json` 并填写：
+可将 `deploy-config.example.json` 复制为 `deploy-config.json`，内容与下面一致：
 
 ```json
 {
-  "host": "NAS 的 IP 或主机名",
-  "uid": "米家用户数字 UID，不带 u",
-  "ssh_key": "SSH 私钥绝对路径；留空使用 SSH 默认配置（ssh 通道）",
+  "host": "",
+  "uid": "",
+  "ssh_key": "",
   "user": "root",
   "port": 22,
   "transport": "auto",
@@ -31,18 +37,35 @@ socat 初始化时通过本地 CA 校验 TLS 证书链，再从服务端证书�
 }
 ```
 
-`deploy-config.json` 已被 Git 忽略。新增字段：`channel`（ssh/socat/auto）、`shell_port`（socat root shell 端口）、`cert_dir`（socat 通道的 mTLS 证书目录）。ssh 通道的 `transport`/`ssh_key` 语义不变：Windows 上 `auto` 优先使用 WSL 中的 `ssh` 和 `scp`；首次连接新 NAS 时应先手动确认主机密钥。
+命令行参数优先于配置文件，未指定的字段沿用配置，再使用默认值。仓库已忽略 `deploy-config.json`。完整参数见 `python -X utf8 deploy-plugins.py --help`。
+
+- `host` 填 NAS 的 IPv4 地址或主机名，`uid` 填米家数字 UID（不带 `u`）。交互终端会询问缺失的值。PowerShell 可用 `-NasIp` 和 `-Uid` 覆盖这两项。
+- `socat` 使用 `shell_port` 和 `cert_dir`。后者留空时自动查找桌面端的 `minasCert` 目录，也可用 Python 参数 `--cert-dir` 指定。
+- `ssh` 使用 `user`、`port`、`transport` 和 `ssh_key`。PowerShell 的 `-User` 对应 SSH 用户。私钥字段只填文件路径，留空使用 SSH 默认配置。`transport: auto` 仅控制 SSH 的运行环境，Windows 检测到 WSL 时优先使用其中的 `ssh` 和 `scp`。首次连接前请在相同环境中核对主机密钥。
 
 ## 常用命令
 
+以下示例均从仓库根目录运行。`--list`、`--pack-only` 和 PowerShell 的 `-OnlyPack` 可离线使用，无需提供连接信息。
+
 ```powershell
-python .\deploy-plugins.py --list
-python .\deploy-plugins.py --channel socat              # Windows 推荐：对 dropbear bug 免疫
-python .\deploy-plugins.py --channel socat --select sysmon,motrix
-python .\deploy-plugins.py --select none                # 只验证连接不部署
+python -X utf8 deploy-plugins.py --list
+python -X utf8 deploy-plugins.py --select sysmon --pack-only deploy-packages/sysmon.zip
+.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1 -OnlyPack
 ```
 
-命令行参数可以覆盖配置文件，完整列表见 `python deploy-plugins.py --help`。脚本只打包和上传被选中的插件，然后调用该插件自带的 NAS 端安装脚本。sysmon 使用 `deploy/deploy2.sh`；Motrix 还会收到 NAS 地址参数。没有 `INFO` 和安装脚本的目录不会出现在菜单中。选择多个插件时，任何一个安装失败都会停止后续安装。
+PowerShell 的 `-OnlyPack` 将 dockerctl、pcbackup 和 sysmon 的 ZIP 写到仓库根目录，文件名为 `<插件ID>-plugin.zip`。Motrix 保留原输出路径 `xiaomi-nas-plugin-motrix/motrix-plugin.zip`。需要自定义路径时用 Python 的 `--pack-only`。
+
+`--select none` 会连接 NAS 并执行当前通道的前置检查，不会上传或安装插件。检查通过不保证 WebDAV 或 SCP 上传成功，也不代表插件能安装或正常启动。
+
+```powershell
+python -X utf8 deploy-plugins.py --select none
+```
+
+部署多个插件可用 `python -X utf8 deploy-plugins.py --select sysmon,motrix`。只部署 sysmon 也可用 PowerShell 入口 `.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1 -Channel socat`。
+
+两条通道都使用同一个插件包和 NAS 安装入口。sysmon 使用 `deploy/deploy2.sh`，其余三个使用 `deploy/deploy.sh`。Motrix 还会收到 NAS 地址参数。按单个插件 ID 打包或部署时，只检查该插件的 `INFO` 和安装脚本。按 ID 部署时直接显示所选插件的名称、ID 和版本。编号选择和多选沿用 `--list` 的完整列表及顺序。
+
+批量部署时，准备、上传或安装失败都会停止后续部署。socat 安装结果未确认时会保留暂存目录，请先检查插件状态再决定是否重试。若提示“已安装，暂存目录清理未确认”，只需检查提示中的暂存目录，无需重新安装。工具会继续处理后续插件，全部安装成功时退出码为 0。
 
 安装脚本会修改 NAS 上的插件目录、注册信息和相关服务。运行前请确认选择的插件及其专属部署要求；例如 Motrix 要求 NAS 上已有相应 Docker 镜像。
 
@@ -51,8 +74,8 @@ python .\deploy-plugins.py --select none                # 只验证连接不部�
 1. **CRLF 分流**：打包时自动重写部署包——仅对 `.sh/.py/.cgi/.lua/.json/INFO/control` 等文本做 CRLF 修正，png/woff 等二进制原样保留（真机事故教训：`tr` 碰 PNG 会删掉 0x0D 字节导致图标损坏）
    nc 执行的脚本文本也会在本地编码前统一为 LF，避免 Windows 换行导致 Bash 失败；base64 传输后的正文不再经过 `tr` 改写。
 2. **PATH 补全**：socat 通道执行时自动 `export PATH=$PATH:/usr/sbin:/sbin`（iptables 等工具在 /sbin，非交互 shell 找不到）
-3. SSH 根据远端退出状态判定部署结果。socat 在本次安装命令成功后返回独立标记。缺少标记时停止后续部署并保留本次暂存目录供排查。
-4. **HTTP 响应**：获取 WebDAV 凭据时使用 Python 标准库处理 Content-Length、连接关闭及单块/多块 chunked 响应，完整读取后再解析 JSON。HTTP 错误或传输截断不会缓存为成功结果，可以重新请求。
+3. SSH 根据远端退出状态判定部署结果。socat 分别确认前置检查、暂存目录准备和安装结果。暂存目录未确认时不会上传，安装未确认时停止后续部署并保留本次暂存目录供排查。
+4. 获取 WebDAV 凭据时，分块响应必须收到结束空行，依赖连接关闭判断长度的响应必须正常结束 TLS 连接。响应不完整时不会缓存凭据。WebDAV 上传仅在收到 HTTP 200、201 或 204 后继续安装。
 5. **暂存目录权限**：上传前将部署暂存目录归属设为插件系统用户名 `u<uid>`，权限为 `755`，避免 root 创建的目录阻止 WebDAV 用户写入；米家数字 UID 不直接作为系统 UID 使用。
 
 ## 本地回归

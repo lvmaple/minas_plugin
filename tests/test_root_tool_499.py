@@ -1,22 +1,31 @@
 """Offline tests for xiaomi-nas-root-tool-1.0.10.499.
 
-No certificates, sockets, NAS, or root payloads are executed. The NAS transport is replaced by
-FakeNas and the script under test is loaded from disk like the 462 test suite does. Unit tests cover
-the pure builders and the swap/restore/staging helpers against scripted HTTP conversations; the
-flow tests drive run() end to end on a small in-memory model of the plugin directory.
+No NAS or root payloads are executed. The NAS transport is replaced by FakeNas and the script under test
+is loaded from disk like the 462 test suite does. Unit tests cover the pure builders and the
+swap/restore/staging helpers against scripted HTTP conversations; the flow tests drive run() end to
+end on a small in-memory model of the plugin directory. ResponseReadTests scripts a connection that
+fails mid-answer; ResponseOverTlsTests does the same against the loopback mTLS server of
+tls_fixture (needs `openssl` on PATH). NasTlsTest runs the real certificate handling against it.
 
 Run from the repository root:
     python -B -X utf8 -m unittest discover -s tests -p test_root_tool_499.py -v
 """
 import argparse
+import base64
 import importlib.util
 import io
+import json
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import tls_fixture
 
 HERE = Path(__file__).resolve().parent
 TOOL_DIR = HERE.parent / "xiaomi-nas-root-tool-1.0.10.499"
@@ -35,6 +44,7 @@ def load(path, register=None):
 
 COMMON = load("minas_tool_common.py", register="minas_tool_common")
 ROOT = load("xiaomi-nas-root.py")
+
 
 PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPn4testfakekeytestfakekeytestfakeke y test@pc"
 PLUGIN = "/pool0/plugin"
@@ -201,6 +211,141 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(COMMON.dechunk(body), b"ok\n")
         self.assertEqual(COMMON.split_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + body),
                          (200, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked", b"ok\n"))
+
+    def test_tls_context_drops_only_strict_verification(self):
+        default = ssl.create_default_context()
+        default.verify_flags |= ssl.VERIFY_X509_STRICT       # on by default since Python 3.13
+        expected = int(default.verify_flags) & ~int(ssl.VERIFY_X509_STRICT)
+        with patch.object(ssl, "create_default_context", lambda **_kwargs: default), \
+                patch.object(ssl.SSLContext, "load_cert_chain") as load_cert:
+            context = COMMON.tls_context("ca.pem", "cert.pem", "key.pem")
+        self.assertEqual(int(context.verify_flags), expected)
+        self.assertEqual((context.verify_mode, context.check_hostname), (ssl.CERT_REQUIRED, True))
+        load_cert.assert_called_once_with("cert.pem", "key.pem")
+
+    def test_failed_cn_probe_reports_the_last_failure(self):
+        """An unreachable NAS is not a missing server CN: the real cause has to reach the user."""
+        with tempfile.TemporaryDirectory() as temp:
+            body = base64.b64encode(b"cn=nas.90000123.abcd.2").decode()
+            Path(temp, "90000123_abcd_cert.pem").write_text(
+                "-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n" % body)
+            with patch.object(COMMON, "tls_context"), \
+                    patch.object(socket, "create_connection",
+                                 side_effect=OSError("connection refused")) as connect:
+                with self.assertRaises(COMMON.ToolError) as caught:
+                    COMMON.Nas("nas.example", temp)
+            self.assertEqual(connect.call_count, 5)         # every role suffix was tried
+        self.assertIn("connection refused", str(caught.exception))
+
+
+class ScriptedSocket:
+    """recv() returns the scripted pieces in order; an exception in the script is raised instead."""
+
+    def __init__(self, *pieces):
+        self.pieces = list(pieces)
+        self.closed = False
+
+    def settimeout(self, timeout):
+        pass
+
+    def sendall(self, data):
+        pass
+
+    def recv(self, size):
+        piece = self.pieces.pop(0)
+        if isinstance(piece, BaseException):
+            raise piece
+        return piece
+
+    def close(self):
+        self.closed = True
+
+
+RESET = ConnectionResetError(104, "connection reset by peer")
+LENGTH_HEAD = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"
+CHUNKED_HEAD = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+class ResponseReadTests(unittest.TestCase):
+    """A connection that fails while a response is being read must not pass for the end of it."""
+
+    def read(self, *pieces):
+        return COMMON._read_response(ScriptedSocket(*pieces), 1)
+
+    def test_complete_response_survives_an_unclean_close(self):
+        self.assertEqual(self.read(LENGTH_HEAD + b"0123456789", RESET), LENGTH_HEAD + b"0123456789")
+        body = b"5\r\nhello\r\n0\r\n\r\n"
+        self.assertEqual(self.read(CHUNKED_HEAD + body[:-1], b"\n", RESET), CHUNKED_HEAD + body)
+
+    def test_truncated_content_length_answer_is_an_error_naming_the_cause(self):
+        for answer in (LENGTH_HEAD + b"01234", b"HTTP/1.1 200 OK\r\nContent-Len"):
+            with self.subTest(answer=answer):
+                sock = ScriptedSocket(answer, RESET)
+                with self.assertRaises(OSError) as caught:
+                    COMMON._read_response(sock, 1)
+                self.assertIn("响应不完整, ConnectionResetError: [Errno 104] connection reset by peer", str(caught.exception))
+
+    def test_truncated_chunked_answer_is_an_error(self):
+        for body in (b"5\r\nhel", b"5\r\nhello\r\n", b"5\r\nhello\r\n7\r\nabc"):
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(OSError, "响应不完整"):
+                    self.read(CHUNKED_HEAD + body, RESET)
+
+    def test_silence_before_a_framed_answer_is_complete_is_an_error(self):
+        silence = [socket.timeout("timed out")] * 3
+        with self.assertRaisesRegex(OSError, "响应不完整, 连续 3 次等待超时"):
+            self.read(LENGTH_HEAD + b"0123", *silence)
+        # A server that answers and then keeps the connection open is not a failure.
+        self.assertEqual(self.read(LENGTH_HEAD + b"0123456789", *silence), LENGTH_HEAD + b"0123456789")
+
+    def test_answer_cut_short_by_a_clean_close_is_an_error_too(self):
+        """The common case: the peer simply closes (or its close looks clean to TLS) before the end."""
+        for answer in (LENGTH_HEAD + b"01234", b"HTTP/1.1 200 OK\r\nContent-Len", b""):
+            with self.subTest(answer=answer):
+                with self.assertRaisesRegex(OSError, "响应不完整, 对端关闭了连接"):
+                    self.read(answer, b"")
+
+    def test_last_chunk_requires_the_final_empty_line(self):
+        end = CHUNKED_HEAD + b"2\r\n{}\r\n0\r\n"
+        for suffix in (b"", b"\r", b"X-Test: partial", b"X-Test: ok\r\n"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(OSError, "响应不完整"):
+                self.read(end + suffix, b"")
+        complete = end + b"X-Test: ok\r\n\r\n"
+        self.assertEqual(self.read(complete, RESET), complete)
+
+    def test_close_delimited_body_requires_eof(self):
+        head = b"HTTP/1.1 200 OK\r\n\r\n"
+        self.assertEqual(self.read(head + b"{}", b""), head + b"{}")     # clean close
+        with self.assertRaisesRegex(OSError, "响应不完整"):
+            self.read(head + b"partial", RESET)
+        with self.assertRaisesRegex(OSError, "响应不完整"):
+            self.read(head + b"partial", *([socket.timeout()] * 3))
+
+    def test_bodiless_success_statuses_carry_no_body_to_wait_for(self):
+        self.assertEqual(self.read(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", b""),
+                         b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+
+    def session(self, *pieces):
+        nas = COMMON.Nas.__new__(COMMON.Nas)
+        nas.ip, nas.server_name = "nas.example.test", "nas.90000123.abcd.0"
+        nas.ctx = MagicMock(wrap_socket=lambda raw, **_kwargs: ScriptedSocket(*pieces))
+        return nas, patch.object(socket, "create_connection", return_value=MagicMock())
+
+    def test_api_answer_cut_off_midway_is_a_network_failure_not_bad_json(self):
+        answer = b'{"code":0,"data":{"webDAV":{"username":"u1"'
+        nas, connect = self.session(CHUNKED_HEAD + b"%x\r\n" % len(answer) + answer, RESET)
+        with connect:
+            with self.assertRaises(COMMON.ApiError) as caught:
+                nas.api("filemgr/get_pool_info", {"selector": ["webDAV"]})
+        message = str(caught.exception)
+        self.assertIn("filemgr/get_pool_info 网络异常（响应不完整", message)
+        self.assertIn("connection reset by peer", message)
+
+    def test_download_cut_off_midway_is_not_returned_as_a_shorter_file(self):
+        nas, connect = self.session(LENGTH_HEAD + b"01234", RESET)
+        with connect:
+            with self.assertRaises(OSError):
+                nas.request(5000, "GET", "/pool0/plugin/pluginsrc/xunlei/ui/xunlei.cgi")
 
 
 class BuilderTest(unittest.TestCase):
@@ -468,6 +613,72 @@ class RunFlowTest(unittest.TestCase):
         with self.assertRaises(COMMON.ToolError) as ctx:
             ROOT.run(self.args())
         self.assertIn("--pool", str(ctx.exception))
+
+
+@unittest.skipUnless(tls_fixture.OPENSSL, "OpenSSL generates temporary test certificates")
+class NasTlsTest(unittest.TestCase):
+    """Nas's certificate handling against a loopback mTLS server whose CA has Xiaomi's defect:
+    CA:TRUE without the critical flag, which the strict verification of Python 3.13+ rejects."""
+
+    def setUp(self):
+        self.pki = tls_fixture.XiaomiStylePki()
+        self.addCleanup(self.pki.cleanup)
+
+    def test_strict_default_accepts_a_ca_without_critical_basic_constraints(self):
+        with self.pki.serving("0"):
+            nas = COMMON.Nas("nas.example.test", str(self.pki.cert_dir))
+        self.assertEqual((nas.uid, nas.server_name), ("90000123", "nas.90000123.abcd.0"))
+
+    def test_server_name_outside_the_candidates_is_rejected_with_the_cause(self):
+        with self.pki.serving("9"):
+            with self.assertRaises(COMMON.ToolError) as caught:
+                COMMON.Nas("nas.example.test", str(self.pki.cert_dir))
+        self.assertIn("Hostname mismatch", str(caught.exception))
+
+
+@unittest.skipUnless(tls_fixture.OPENSSL, "OpenSSL generates temporary test certificates")
+class ResponseOverTlsTests(unittest.TestCase):
+    """The read loop against a real TLS peer, ended the ways a server can end a connection."""
+
+    BODY = json.dumps({"code": 0, "data": {"webDAV": {"username": "u90000123", "password": "fixture"}}}).encode()
+    LENGTH = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(BODY)
+    CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n" % len(BODY)
+
+    def setUp(self):
+        self.pki = tls_fixture.XiaomiStylePki()
+        self.addCleanup(self.pki.cleanup)
+
+    def api(self, answer, ending):
+        with self.pki.serving("0", tls_fixture.answering(answer, ending)):
+            nas = COMMON.Nas.__new__(COMMON.Nas)
+            nas.ip, nas.server_name = "nas.example.test", "nas.90000123.abcd.0"
+            nas.ctx = COMMON.tls_context(str(self.pki.cert_dir / "ca_chain.pem"),
+                                         str(self.pki.cert_dir / "90000123_abcd_cert.pem"),
+                                         str(self.pki.cert_dir / "90000123_abcd_private_key.pem"))
+            return nas.api("filemgr/get_pool_info", {"selector": ["webDAV"]})
+
+    def test_complete_answer_survives_a_close_without_close_notify(self):
+        for answer in (self.LENGTH + self.BODY, self.CHUNKED + self.BODY + b"\r\n0\r\n\r\n"):
+            for ending in (tls_fixture.clean, tls_fixture.abrupt):
+                with self.subTest(answer=answer[:34], ending=ending.__name__):
+                    response = self.api(answer, ending)
+                    self.assertEqual(response["data"]["webDAV"]["username"], "u90000123")
+
+    def test_close_delimited_answer_requires_clean_tls_shutdown(self):
+        answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + self.BODY
+        self.assertEqual(self.api(answer, tls_fixture.clean)["code"], 0)
+        with self.assertRaisesRegex(COMMON.ApiError, "响应不完整"):
+            self.api(answer, tls_fixture.abrupt)
+
+    def test_answer_cut_off_midway_is_a_network_failure_naming_the_cause(self):
+        answers = (self.LENGTH + self.BODY[:20], self.CHUNKED + self.BODY[:20],
+                   b"HTTP/1.1 200 OK\r\nContent-Len")
+        for ending in (tls_fixture.clean, tls_fixture.abrupt, tls_fixture.reset):
+            for answer in answers:
+                with self.subTest(ending=ending.__name__, answer=answer[:34]):
+                    with self.assertRaises(COMMON.ApiError) as caught:
+                        self.api(answer, ending)
+                    self.assertIn("filemgr/get_pool_info 网络异常（响应不完整", str(caught.exception))
 
 
 if __name__ == "__main__":

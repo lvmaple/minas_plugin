@@ -118,37 +118,14 @@ xiaomi-nas-plugin-pcbackup/
 
 ## 部署
 
-### 前置条件
+从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。
 
-- NAS 已开启 SSH，Windows 可 `ssh root@<NAS_IP>` 免密登录（工程里
-  `xiaomi-storage-minas-tool` 有开 SSH 的脚本）
-- 真机 UID：<NAS_UID> / IP：<NAS_IP>（可在命令行参数覆盖）
+- Python `python -X utf8 deploy-plugins.py --select pcbackup`
+- PowerShell `.\xiaomi-nas-plugin-pcbackup\deploy\package-and-upload.ps1`
 
-### 一键部署（Windows PowerShell）
+PowerShell 可用 `-NasIp`、`-Uid` 和 `-Channel` 覆盖配置。加 `-OnlyPack` 可以离线打包，无需地址或 UID。
 
-```powershell
-cd <PROJECT_DIR>\xiaomi-nas-plugin-pcbackup\deploy
-.\package-and-upload.ps1                    # 默认 <NAS_IP> / uid <NAS_UID>
-```
-
-### 手动部署
-
-```bash
-# 1. 上传解压到 NAS /tmp/_pcbackup_pkg
-scp pcbackup-plugin.zip root@<NAS_IP>:/tmp/
-ssh root@<NAS_IP> "unzip -o /tmp/pcbackup-plugin.zip -d /tmp/_pcbackup_pkg"
-
-# 2. 执行部署脚本（自动：备份 .list/nginx → 部署目录 → www 软链 → 注册 → systemd → nginx 注入）
-ssh root@<NAS_IP> "sh /tmp/_pcbackup_pkg/deploy/deploy.sh <NAS_UID>"
-
-# 3. 完全退出米家 App / 桌面端后重进（App 启动时才拉插件列表）
-```
-
-也可以在工程根目录使用统一部署工具；已有 socat root shell 时通过 nc 通道执行 NAS 命令，无需 SSH exec：
-
-```powershell
-python -X utf8 deploy-plugins.py --select pcbackup --channel socat
-```
+原厂固件 1.0.10.499 实测能通过 SSH 认证，但无法远程执行命令或使用 SCP 上传。1.0.9.462 也有同样记录。只有固件同时支持这两项功能时，才可显式选择 SSH。
 
 连接信息与客户端证书配置见[统一部署说明](../DEPLOY-PLUGINS.md)。部署会重启后端服务，应在备份任务空闲时执行。升级前保留旧程序、`INFO`、注册条目及开机恢复副本，保留现有运行状态目录（迁移前为插件 `etc/`，迁移后为 `/data/backup/plugins/pcbackup/state/`）和备份数据。程序回滚也应继续使用当前持久状态目录，避免用旧 `etc/` 快照覆盖最新任务和断点。升级后确认 `/api/health` 的版本、`INFO` 和注册版本一致，`index.html` 引用 `app.js?v=1.6.4`，并重新打开插件加载新前端。
 

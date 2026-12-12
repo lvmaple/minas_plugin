@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import shutil
 import socket
@@ -10,9 +11,11 @@ import threading
 import unittest
 import zipfile
 from argparse import Namespace
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import tls_fixture
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy-plugins.py"
 spec = importlib.util.spec_from_file_location("deploy_plugins", SCRIPT)
@@ -76,6 +79,58 @@ class DeployPluginsTests(unittest.TestCase):
             self.assertEqual(deploy.main(args + ['1'], root=root), 0)
             with zipfile.ZipFile(archive) as packed:
                 self.assertEqual(json.loads(packed.read('INFO'))['plugin'], 'dockerctl')
+
+    def test_deploy_by_id_only_reads_the_requested_plugin(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(deploy, 'make_client') as client, \
+                patch.object(deploy, 'deploy_plugin') as install:
+            root = Path(temp)
+            selected = root / 'xiaomi-nas-plugin-sysmon'
+            (selected / 'deploy').mkdir(parents=True)
+            (selected / 'INFO').write_text('{"plugin":"sysmon","name":"系统状态","version":"1.2.3"}',
+                                           encoding='utf-8')
+            (selected / 'deploy/deploy2.sh').touch()
+            sibling = root / 'xiaomi-nas-plugin-dockerctl'
+            sibling.mkdir()
+            (sibling / 'INFO').write_text('{incomplete', encoding='utf-8')
+
+            args = ['--host', 'nas.example.test', '--uid', '123', '--select']
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(deploy.main(args + [' SysMon '], root=root), 0)
+            self.assertIn('系统状态 (sysmon, 1.2.3)', output.getvalue())
+            self.assertNotRegex(output.getvalue(), r'(?m)^\s*(?:\d+|a)\. ')
+            self.assertNotIn('可部署插件', output.getvalue())
+            self.assertEqual(install.call_args.args[0].plugin_id, 'sysmon')
+            with patch.object(deploy, 'read_config', side_effect=AssertionError('unexpected config read')):
+                for selection in ('missing', 'dockerctl', '1', 'all', 'sysmon,dockerctl'):
+                    with self.subTest(selection=selection):
+                        self.assertEqual(deploy.main(args + [selection], root=root), 1)
+                self.assertEqual(deploy.main(['--list', '--select', 'sysmon'], root=root), 1)
+            client.assert_called_once()
+            install.assert_called_once()
+
+    def test_list_and_numeric_selection_keep_the_full_menu_order(self):
+        with redirect_stdout(io.StringIO()) as listing:
+            self.assertEqual(deploy.main(['--list', '--select', 'sysmon']), 0)
+        with patch.object(deploy, 'read_config', return_value={}), patch.object(deploy, 'make_client'), \
+                patch.object(deploy, 'deploy_plugin') as install, redirect_stdout(io.StringIO()) as menu:
+            self.assertEqual(deploy.main(['--host', 'nas.example.test', '--uid', '123', '--select', '1']), 0)
+        for number, plugin in enumerate(deploy.discover_plugins(), 1):
+            entry = f'{number}. {plugin.name} ({plugin.plugin_id}, {plugin.version})'
+            self.assertIn(entry, listing.getvalue())
+            self.assertIn(entry, menu.getvalue())
+        install.assert_called_once()
+        self.assertEqual(install.call_args.args[0].plugin_id, 'dockerctl')
+
+    def test_interactive_menu_with_one_plugin_still_allows_cancel(self):
+        plugins = deploy.discover_plugins(only='sysmon')
+        with patch.object(deploy, 'discover_plugins', return_value=plugins), \
+                patch.object(deploy, 'read_config', return_value={}), patch.object(deploy, 'make_client'), \
+                patch.object(deploy, 'deploy_plugin') as install, patch('builtins.input', return_value='0') as prompt, \
+                redirect_stdout(io.StringIO()) as menu:
+            self.assertEqual(deploy.main(['--host', 'nas.example.test', '--uid', '123']), 0)
+        prompt.assert_called_once()
+        self.assertIn('0. 全部不部署', menu.getvalue())
+        install.assert_not_called()
 
     def test_pack_only_keeps_one_canonical_copy_of_each_bootstrap(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -176,16 +231,60 @@ class DeployPluginsTests(unittest.TestCase):
         args = Namespace(host=None, uid=None, ssh_key=None, user=None,
                          port=None, transport=None, channel=None,
                          shell_port=None, cert_dir=None)
-        config = {"host": "nas.local", "uid": "123", "ssh_key": "",
+        config = {"host": "nas.local", "uid": "123", "ssh_key": "", "channel": "ssh",
                   "user": "root", "port": 2222, "transport": "native"}
         with patch("builtins.input") as prompt:
             connection = deploy.make_connection(args, config)
         prompt.assert_not_called()
         self.assertEqual(connection, deploy.Connection(
-            "nas.local", "123", "root", 2222, None, "native"))
+            "nas.local", "123", "root", 2222, None, "native", "ssh"))
+
+    def test_example_config_works_once_host_and_uid_are_filled(self):
+        """Filling host and uid in the template must select the supported channel."""
+        config = json.loads((deploy.ROOT / 'deploy-config.example.json').read_text(encoding='utf-8'))
+        args = Namespace(host=None, uid=None, ssh_key=None, user=None,
+                         port=None, transport=None, channel=None,
+                         shell_port=None, cert_dir=None)
+        with patch("builtins.input", side_effect=AssertionError('unexpected prompt')), \
+                patch.object(deploy.shutil, 'which', return_value=None):
+            connection = deploy.make_connection(args, dict(config, host='nas.local', uid='123'))
+            self.assertIsNone(connection.ssh_key)
+            self.assertEqual((connection.user, connection.port, connection.shell_port), ('root', 22, 2323))
+            self.assertEqual(connection.channel, "socat")
+
+    def test_channel_defaults_and_explicit_overrides_on_each_platform(self):
+        for platform in ("nt", "posix"):
+            for config, option, expected in (
+                    ({}, None, "socat"),
+                    ({"channel": "auto"}, None, "socat"),
+                    ({"channel": "ssh"}, None, "ssh"),
+                    ({"channel": "ssh"}, "auto", "socat"),
+                    ({"channel": "ssh"}, "socat", "socat"),
+                    ({"channel": "socat"}, "ssh", "ssh")):
+                args = Namespace(host="nas.local", uid="123", channel=option, port=None, user=None,
+                                 ssh_key="", transport="native", shell_port=None, cert_dir=None)
+                with self.subTest(platform=platform, config=config, option=option), \
+                        patch.object(deploy, "os", Namespace(name=platform)):
+                    self.assertEqual(deploy.make_connection(args, config).channel, expected)
+
+    def test_only_the_selected_channel_prompts_or_validates_its_settings(self):
+        args = Namespace(host="nas.local", uid="123", channel="socat", port=None, user=None,
+                         ssh_key=None, transport=None, shell_port=None, cert_dir=None)
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=AssertionError("unexpected SSH prompt")):
+            self.assertEqual(deploy.make_connection(args, {}).channel, "socat")
+            config = dict(user="invalid!", port="invalid", transport="invalid", shell_port="4567")
+            self.assertEqual(deploy.make_connection(args, config).shell_port, 4567)
+            for port in ("invalid", -1, 65536, None):
+                with self.subTest(port=port), self.assertRaisesRegex(ValueError, "socat"):
+                    deploy.make_connection(args, {"shell_port": port})
+            args.channel = "ssh"
+            args.ssh_key = ""
+            self.assertEqual(deploy.make_connection(args, {"shell_port": "invalid"}).channel, "ssh")
 
     def test_none_option_checks_ssh_but_never_uploads(self):
-        with patch.object(deploy.SshClient, "check_connection") as check, \
+        with patch.object(deploy, "read_config", return_value={}), \
+             patch.object(deploy.SshClient, "check_connection") as check, \
              patch.object(deploy, "deploy_plugin") as install:
             result = deploy.main(["--host", "nas.local", "--uid", "123",
                                   "--transport", "native", "--ssh-key=",
@@ -194,6 +293,14 @@ class DeployPluginsTests(unittest.TestCase):
         self.assertEqual(result, 0)
         check.assert_called_once()
         install.assert_not_called()
+
+    def test_ssh_empty_exec_response_does_not_claim_wrong_user(self):
+        client = deploy.SshClient(deploy.Connection("nas.local", "123", channel="ssh"))
+        for output, reason in (("", "SSH.*无输出"), ("1001\n", "不是 root")):
+            result = subprocess.CompletedProcess([], 0, output, "")
+            with self.subTest(output=output), patch.object(client, "ssh", return_value=result):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    client.check_connection()
 
     def test_fix_text_crlf_only_touches_text_suffixes(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -238,6 +345,7 @@ class SocatTlsTests(unittest.TestCase):
             def __init__(self, *args):
                 self.verify_mode = ssl.CERT_REQUIRED
                 self.check_hostname = True
+                self.verify_flags = ssl.VERIFY_X509_TRUSTED_FIRST | ssl.VERIFY_X509_STRICT   # the 3.13+ default
                 self.load_cert_chain = MagicMock()
 
             def wrap_socket(self, raw, server_hostname):
@@ -274,6 +382,7 @@ class SocatTlsTests(unittest.TestCase):
         self.assertTrue(all(mode == ssl.CERT_REQUIRED and not hostname for mode, hostname, _ in self.handshakes))
         self.assertTrue(client.ctx.check_hostname)
         self.assertEqual(client.ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(client.ctx.verify_flags, ssl.VERIFY_X509_TRUSTED_FIRST)   # only strict is dropped
         self.context_factory.assert_called_once_with(cafile=str(self.cert_dir / 'ca_chain.pem'))
         self.verified.load_cert_chain.assert_called_once_with(
             str(self.cert_dir / '123_test_cert.pem'), str(self.cert_dir / '123_test_private_key.pem'))
@@ -305,8 +414,10 @@ class SocatTlsIntegrationTests(unittest.TestCase):
             subprocess.run(['openssl', *args], cwd=self.root, check=True,
                            capture_output=True, timeout=15)
 
+        # Xiaomi's CA declares CA:TRUE without the critical flag; the OpenSSL default would mark it critical.
         openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                '-subj', '/CN=Deployment-Test-CA', '-keyout', 'ca.key', '-out', 'ca_chain.pem')
+                '-subj', '/CN=Deployment-Test-CA', '-keyout', 'ca.key', '-out', 'ca_chain.pem',
+                '-addext', 'basicConstraints=CA:TRUE')
         for name, cn, usage in [('server', 'nas.123.server.2', 'serverAuth'),
                                 ('123_test', 'nas.123.client.1', 'clientAuth')]:
             openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + cn,
@@ -364,8 +475,10 @@ class SocatTlsIntegrationTests(unittest.TestCase):
         address = self.server()
         connect = socket.create_connection
         connection = deploy.Connection('nas.example.test', '123', 'root', 22, None, 'native', 'socat')
+        # Python 3.13+ verifies strictly by default; emulate it so the test guards the fix on older interpreters too
         with patch.object(deploy, 'find_cert_dir', return_value=self.root), \
-                patch.object(deploy.socket, 'create_connection', side_effect=lambda *a, **kw: connect(address, timeout=3)):
+                patch.object(deploy.socket, 'create_connection', side_effect=lambda *a, **kw: connect(address, timeout=3)), \
+                patch.object(ssl, 'create_default_context', tls_fixture.python_313_context):
             client = deploy.SocatClient(connection)
         self.assertEqual(client.server_cn, 'nas.123.server.2')
         self.assertTrue(client.ctx.check_hostname)

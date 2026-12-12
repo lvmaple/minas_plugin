@@ -87,6 +87,88 @@ def find_cert_dir(explicit):
     return None
 
 
+def tls_context(ca, cert, key):
+    """mTLS 用的 SSLContext: 信任 ca 里的 CA 链, 加载客户端证书与私钥。
+
+    Python 3.13 起 create_default_context 默认带 VERIFY_X509_STRICT, 而小米 CA 不满足其中的
+    RFC 5280 一致性要求（basicConstraints 没标 critical）, 每次握手都会失败。这里只关掉这一层
+    检查: CA 链签名、有效期与主机名校验保持默认强度。
+    """
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+class TruncatedResponse(OSError):
+    """响应没收全, 连接就断了或不再有数据（见 _read_all）。"""
+
+
+def _incomplete(raw, *, eof):
+    """有明确长度或分块时检查完整边界，否则必须收到 EOF，超时和读取错误不能视为结束。"""
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep:
+        return True
+    fields = head.split(b"\r\n", 1)[0].split(b" ", 2)      # HTTP/1.1 204 No Content
+    if len(fields) >= 2 and fields[1] in (b"204", b"304"):  # 没有正文的成功状态
+        return False
+    length = re.search(br"(?im)^content-length:\s*(\d+)\s*$", head)
+    if length:
+        return len(body) < int(length.group(1))
+    if re.search(br"(?im)^transfer-encoding:\s*chunked", head):
+        pos = 0
+        while True:
+            end = body.find(b"\r\n", pos)
+            if end < 0:
+                return True
+            try:
+                size = int(body[pos:end].split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                return True
+            if size == 0:
+                # 零块之后还可能有 trailer，最后的空行才是消息结束位置。
+                return body.find(b"\r\n\r\n", end) < 0
+            data_end = end + 2 + size
+            if size < 0 or body[data_end:data_end + 2] != b"\r\n":
+                return True
+            pos = data_end + 2
+    return not eof
+
+
+def _read_all(sock, timeout):
+    """读到对端关闭连接为止。收到的响应若按自身分帧确定没收全, 抛 TruncatedResponse
+    说明读取是怎么结束的, 不把半截响应当作完整结果返回。"""
+    chunks = []
+    idle = 0
+    ended = None
+    eof = False
+    sock.settimeout(timeout)
+    while True:
+        try:
+            d = sock.recv(65536)
+        except socket.timeout:
+            # Connection: close 语义下服务器发完才关连接；超时多为网络慢，
+            # 连续空转三次才放弃
+            idle += 1
+            if idle < 3:
+                continue
+            ended = "连续 %d 次等待超时" % idle
+        except OSError as exc:
+            ended = "%s: %s" % (type(exc).__name__, exc)
+        else:
+            if d:
+                idle = 0
+                chunks.append(d)
+                continue
+            eof = True
+            ended = "对端关闭了连接"
+        break
+    raw = b"".join(chunks)
+    if _incomplete(raw, eof=eof):
+        raise TruncatedResponse("响应不完整, %s" % ended)
+    return raw
+
+
 class Nas:
     def __init__(self, ip, cert_dir):
         self.ip = ip
@@ -107,18 +189,19 @@ class Nas:
             die("cannot parse cert CN prefix")
         prefix = match.group(0).decode()
         self.sn = None
+        last_error = None
         for role in ("0", "00", "1", "2", "20"):
             candidate = f"{prefix}.{role}"
             raw = None
             try:
-                probe = ssl.create_default_context(cafile=self.ca)
-                probe.load_cert_chain(str(self.cert), str(self.key))
+                probe = tls_context(self.ca, self.cert, self.key)
                 raw = socket.create_connection((ip, 443), timeout=8)
                 with probe.wrap_socket(raw, server_hostname=candidate) as ps:
                     ps.sendall(b"")  # 握手成功即可
                 self.sn = candidate
                 break
-            except Exception:
+            except Exception as exc:
+                last_error = exc
                 if raw is not None:
                     try:
                         raw.close()
@@ -126,10 +209,9 @@ class Nas:
                         pass
                 continue
         if not self.sn:
-            die("no working server CN (tried .0/.00/.1/.2/.20 suffixes)")
+            die("no working server CN (tried .0/.00/.1/.2/.20 suffixes; last error: %s)" % last_error)
         self.uid = self.sn.split(".")[1]
-        self.ctx = ssl.create_default_context(cafile=self.ca)
-        self.ctx.load_cert_chain(self.cert, self.key)
+        self.ctx = tls_context(self.ca, self.cert, self.key)
 
     def https(self, path, body=None, timeout=15):
         raw = socket.create_connection((self.ip, 443), timeout=timeout)
@@ -144,27 +226,10 @@ class Nas:
         else:
             req = ("GET %s HTTP/1.1\r\nHost: n\r\nConnection: close\r\n\r\n" % path).encode()
         s.sendall(req)
-        chunks = []
-        s.settimeout(timeout)
-        # Connection: close 语义下服务器发完才关连接；超时多为网络慢，
-        # 重试至收满（对 timeout 异常重试，对连接关闭/重置停止）
-        idle = 0
-        while True:
-            try:
-                d = s.recv(65536)
-            except socket.timeout:
-                idle += 1
-                if idle >= 3:
-                    break
-                continue
-            except OSError:
-                break
-            if not d:
-                break
-            idle = 0
-            chunks.append(d)
-        s.close()
-        return b"".join(chunks)  # bytes：chunked 长度是字节数，解码必须在解块之后
+        try:
+            return _read_all(s, timeout)  # bytes：chunked 长度是字节数，解码必须在解块之后
+        finally:
+            s.close()
 
     def json_body(self, resp):
         """按字节解码 chunked（长度行是字节数，先 decode 会错位），再解析 JSON。
@@ -211,24 +276,10 @@ class Nas:
         s.sendall(req.encode())
         if body is not None:
             s.sendall(body)
-        chunks = []
-        s.settimeout(timeout)
-        idle = 0
-        while True:
-            try:
-                d = s.recv(65536)
-            except socket.timeout:
-                idle += 1
-                if idle >= 3:
-                    break
-                continue
-            except OSError:
-                break
-            if not d:
-                break
-            chunks.append(d)
-        s.close()
-        return b"".join(chunks).decode("utf-8", "replace")
+        try:
+            return _read_all(s, timeout).decode("utf-8", "replace")
+        finally:
+            s.close()
 
 
 def build_trigger_so(path_out):
@@ -611,7 +662,11 @@ def _setup_smb_share(nas, auth):
     )
     # 独立随机目录，拒绝复用 405，避免清理上次运行或用户原有的目录。
     enc = urllib.parse.quote(weird_name, safe="")
-    response = nas.webdav("MKCOL", "/pool0/data/" + enc + "/", auth=auth)
+    try:
+        response = nas.webdav("MKCOL", "/pool0/data/" + enc + "/", auth=auth)
+    except OSError as exc:
+        # 请求可能已送达但应答丢失: 不复用目录, 也不留下无上下文的异常堆栈
+        raise SmbSetupError("SMB staging MKCOL 网络异常（%s）；停止，不复用已有目录" % exc) from exc
     if not response.split("\r\n", 1)[0].startswith("HTTP/1.1 201 "):
         raise SmbSetupError("SMB staging MKCOL 未返回 201，停止，不复用已有目录")
     weird_real = "/home/%s/pool0/data/%s" % (username, weird_name)
@@ -894,7 +949,10 @@ def main():
 
     # ---------- ① get WebDAV creds ----------
     log("step", "mTLS 获取 WebDAV 凭据 (get_pool_info)")
-    j = nas.json_body(nas.https("/cgi-bin/luci/filemgr/get_pool_info", {"selector": ["webDAV"]}))
+    try:
+        j = nas.json_body(nas.https("/cgi-bin/luci/filemgr/get_pool_info", {"selector": ["webDAV"]}))
+    except OSError as exc:
+        die("get_pool_info 网络异常（%s）" % exc)
     wd = (j.get("data") or {}).get("webDAV") or {}
     if not wd.get("username"):
         die("get_pool_info failed: %s" % j)

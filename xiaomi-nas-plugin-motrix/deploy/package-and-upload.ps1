@@ -1,22 +1,18 @@
+﻿# motrix 使用统一部署工具。-OnlyPack 仅在本地生成 ZIP。
+[CmdletBinding()]
 param(
-    [string] $NasIp = "",
-    [string] $Uid = "",
-    [switch] $OnlyPack
+    [string] $NasIp,
+    [string] $Uid,
+    [switch] $OnlyPack,
+    [string] $User,
+    [ValidateSet("auto", "ssh", "socat")] [string] $Channel
 )
+
 $ErrorActionPreference = "Stop"
 $PluginDir = Split-Path -Parent $PSScriptRoot
-$Zip = Join-Path $PluginDir "motrix-plugin.zip"
-if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
-python (Join-Path $PSScriptRoot "pack.py")
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Zip)) { throw "打包失败" }
-Write-Host "已打包：$Zip"
-if ($OnlyPack) { exit 0 }
-if ([string]::IsNullOrWhiteSpace($NasIp) -or $Uid -notmatch '^\d+$') {
-    throw "部署时请指定 -NasIp <NAS_IP> 和 -Uid <NAS_UID>"
-}
-$drive = $Zip.Substring(0,1).ToLowerInvariant()
-$zipWsl = "/mnt/$drive" + ($Zip.Substring(2) -replace "\\", "/")
-wsl -- bash -lc "scp -o BatchMode=yes -o ConnectTimeout=8 '$zipWsl' root@${NasIp}:/tmp/motrix-plugin.zip"
-if ($LASTEXITCODE -ne 0) { throw "上传失败" }
-wsl -- bash -lc "ssh -o BatchMode=yes root@${NasIp} 'mkdir -p /tmp/motrix-plugin-package && unzip -o /tmp/motrix-plugin.zip -d /tmp/motrix-plugin-package/ && sh /tmp/motrix-plugin-package/deploy/deploy.sh $Uid $NasIp'"
-if ($LASTEXITCODE -ne 0) { throw "部署失败" }
+$RepoRoot = Split-Path -Parent $PluginDir
+# 入口通过 -File 执行时调用行号为 0，父脚本调用时为正数。
+& (Join-Path $RepoRoot "deploy-plugin-common.ps1") -PluginId "motrix" `
+    -PackagePath (Join-Path $PluginDir "motrix-plugin.zip") `
+    -Options $PSBoundParameters -FromParent ($MyInvocation.ScriptLineNumber -gt 0)
+exit $LASTEXITCODE

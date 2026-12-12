@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在本机选择、打包并部署本仓库的小米 NAS 插件。运行 `python deploy-plugins.py --help`。
 
-支持两种连接通道：
+各平台默认走 socat，使用 SSH 需在配置或命令行显式指定：
 - ssh：传统 scp+ssh（要求 NAS 端 SSH exec 可用；固件 1.0.9.462 的 dropbear 有
   exec bug 时认证能过但命令无输出，此通道不可用）
 - socat：经 root shell 的 TCP 通道执行 + WebDAV 上传（不依赖 SSH exec，
@@ -61,11 +61,11 @@ class Plugin:
 class Connection:
     host: str
     uid: str
-    user: str
-    port: int
-    ssh_key: str | None
-    transport: str
-    channel: str = "ssh"          # ssh | socat
+    user: str = "root"
+    port: int = 22
+    ssh_key: str | None = None
+    transport: str = "native"
+    channel: str = "socat"        # ssh | socat
     shell_port: int = 2323        # socat root shell 端口
     cert_dir: str | None = None   # socat 通道的 mTLS 证书目录
 
@@ -134,6 +134,19 @@ def make_connection(args, config):
     uid = required_value(setting("uid"), "米家用户数字 UID（不带 u）")
     if not re.fullmatch(r"[0-9]+", uid):
         raise ValueError("UID 必须为纯数字，不带 u 前缀")
+    # 原厂固件的 SSH exec 支持与客户端运行平台无关。
+    channel = str(setting("channel", default="auto")).lower()
+    if channel in ("auto", "socat"):
+        try:
+            shell_port = int(setting("shell_port", default=2323))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("socat shell 端口必须是数字") from exc
+        if not 1 <= shell_port <= 65535:
+            raise ValueError("socat shell 端口必须在 1–65535 之间")
+        return Connection(host, uid, channel="socat", shell_port=shell_port, cert_dir=setting("cert_dir"))
+    if channel != "ssh":
+        raise ValueError("channel 只能是 ssh、socat 或 auto")
+
     user = str(setting("user", default="root"))
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
         raise ValueError("SSH 用户名无效")
@@ -155,18 +168,7 @@ def make_connection(args, config):
         except EOFError:
             key = ""
     key = str(key).strip() if key is not None else ""
-    channel = str(setting("channel", default="ssh")).lower()
-    if channel == "auto":
-        # socat 通道对 dropbear exec bug 免疫，Windows/固件 1.0.9.x 优先
-        channel = "socat" if os.name == "nt" else "ssh"
-    if channel not in ("ssh", "socat"):
-        raise ValueError("channel 只能是 ssh、socat 或 auto")
-    shell_port = int(setting("shell_port", default=2323))
-    if not 1 <= shell_port <= 65535:
-        raise ValueError("socat shell 端口必须在 1–65535 之间")
-    cert_dir = setting("cert_dir")
-    return Connection(host, uid, user, port, key or None, transport,
-                      channel, shell_port, cert_dir)
+    return Connection(host, uid, user, port, key or None, transport, channel="ssh")
 
 
 class SshClient:
@@ -238,7 +240,9 @@ class SshClient:
         if result.returncode != 0:
             raise RuntimeError("SSH 连接或 NAS 前置检查失败：\n" +
                                (result.stderr.strip() or result.stdout.strip()))
-        if not result.stdout.splitlines() or result.stdout.splitlines()[0].strip() != "0":
+        if not result.stdout.strip():
+            raise RuntimeError("SSH 远程命令无输出，请确认固件支持 SSH exec 和 scp")
+        if result.stdout.splitlines()[0].strip() != "0":
             raise RuntimeError("NAS 端部署需要 root 权限；当前 SSH 用户不是 root")
 
 
@@ -255,6 +259,19 @@ def find_cert_dir(explicit, uid):
     return None
 
 
+class _WebDavResponse(http.client.HTTPResponse):
+    def _read_and_discard_trailer(self):
+        # 标准库容忍最后一个分块后直接 EOF。缓存凭据前必须读到结束空行。
+        while True:
+            line = self.fp.readline(http.client._MAXLINE + 1)
+            if len(line) > http.client._MAXLINE:
+                raise http.client.LineTooLong("trailer line")
+            if not line.endswith(b"\r\n"):
+                raise http.client.IncompleteRead(b"")
+            if line == b"\r\n":
+                return
+
+
 class SocatClient:
     """经 root shell TCP 通道执行命令 + WebDAV mTLS 上传（不依赖 SSH exec）。
 
@@ -268,7 +285,7 @@ class SocatClient:
         if self.cert_dir is None:
             raise ValueError(
                 "socat 通道需要桌面端客户端证书目录（含 *_cert.pem / *_private_key.pem / ca_chain.pem）；"
-                "请用 --cert-dir 指定，或改用 --channel ssh")
+                "请用 --cert-dir 指定，或在配置中填写 cert_dir")
         certs = sorted(self.cert_dir.glob(f"{connection.uid}_*_cert.pem"))
         if not certs:
             certs = sorted(self.cert_dir.glob("*_cert.pem"))
@@ -284,6 +301,10 @@ class SocatClient:
         # server name through a CA-verified handshake, then enable name checks
         # for all subsequent connections. Do not fall back after TLS failure.
         self.ctx = ssl.create_default_context(cafile=str(self.ca))
+        # Python 3.13+ enables VERIFY_X509_STRICT by default and Xiaomi's CA chain fails its
+        # RFC 5280 consistency checks. Drop only that layer: chain signatures, validity and
+        # host name checks keep their default strength.
+        self.ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
         self.ctx.load_cert_chain(str(self.cert), str(self.key))
         # 探测握手期间关闭主机名匹配（仅此一次），正式连接恢复全量校验
         self.ctx.check_hostname = False
@@ -304,11 +325,14 @@ class SocatClient:
 
     # ---- 通道探测 ----
     def check_connection(self):
-        output = self.run_command("id -u && id -u u%s && command -v unzip && command -v python3"
-                                  % self.connection.uid, timeout=15)
-        if not output.strip().startswith("0"):
-            raise RuntimeError("socat root shell 不可用或不是 root：\n" + output[:200])
-        print(f"✓ socat root shell 可用 ({self.connection.host}:{self.connection.shell_port})")
+        command = (f"id -u && id -u u{self.connection.uid} && command -v unzip && command -v python3"
+                   " && echo MINAS_CHECK_OK")
+        output = self.run_command(command, timeout=15)
+        lines = output.strip().splitlines()
+        if not lines or lines[0].strip() != "0" or "MINAS_CHECK_OK" not in lines:
+            raise RuntimeError("socat 前置检查未通过，请检查连接、权限、用户 UID、unzip 和 python3。\n"
+                               + output[:200])
+        print(f"✓ socat 前置检查通过 ({self.connection.host}:{self.connection.shell_port})，尚未验证 WebDAV 上传")
 
     # ---- 命令执行：base64 分块下发（规避 PTY 行缓冲限制） ----
     def run_command(self, script, timeout=60):
@@ -335,9 +359,21 @@ class SocatClient:
         command = "printf '" + "\\n".join(lines) + f"\\n' | timeout {timeout} nc {host} {port}"
         # Pass the wire script directly to Bash so WSL preserves its variables.
         launcher = ["wsl", "--exec", "bash"] if windows else ["bash"]
-        result = subprocess.run(launcher + ["-c", command], text=True,
-                                encoding="utf-8", errors="replace",
-                                capture_output=True, timeout=timeout + 30)
+        try:
+            result = subprocess.run(launcher + ["-c", command], text=True,
+                                    encoding="utf-8", errors="replace",
+                                    capture_output=True, timeout=timeout + 30)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("socat 通道等待本地进程超时") from None
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"socat 通道缺少本地程序 {launcher[0]}") from exc
+        if result.returncode == 124:
+            raise RuntimeError(f"socat 通道等待响应超时（{timeout} 秒）")
+        if result.returncode:
+            location = "WSL" if windows else "本机"
+            detail = result.stderr.strip()[:300] or "没有错误输出"
+            raise RuntimeError(f"{location} socat 通道进程失败（退出码 {result.returncode}），"
+                               f"请检查 bash、timeout、nc 和网络连接。{detail}")
         return self._strip_noise(result.stdout)
 
     @staticmethod
@@ -368,23 +404,29 @@ class SocatClient:
         request = json.dumps({"selector": ["webDAV"]}).encode()
         try:
             with socket.create_connection((self.connection.host, 443), timeout=10) as raw:
-                with self.ctx.wrap_socket(raw, server_hostname=self.server_cn) as stream:
+                with self.ctx.wrap_socket(raw, server_hostname=self.server_cn, suppress_ragged_eofs=False) as stream:
                     stream.settimeout(10)
                     stream.sendall(("POST /cgi-bin/luci/filemgr/get_pool_info HTTP/1.1\r\nHost: n\r\n"
                                     "Connection: close\r\nContent-Type: application/json\r\n"
                                     f"Content-Length: {len(request)}\r\n\r\n").encode() + request)
                     # Let the standard parser handle framing before JSON decoding.
-                    with http.client.HTTPResponse(stream) as response:
+                    with _WebDavResponse(stream) as response:
                         response.begin()
                         if not 200 <= response.status < 300:
-                            raise ValueError("HTTP %s" % response.status)
+                            raise RuntimeError("get_pool_info 返回 HTTP %s" % response.status)
                         body = json.load(response)
 
             webdav = body["data"]["webDAV"]
             cred = f"{webdav['username']}:{webdav['password']}"
             self._webdav_auth = "Basic " + base64.b64encode(cred.encode()).decode()
+        except RuntimeError:
+            raise
         except Exception as exc:
-            raise RuntimeError("get_pool_info 获取 WebDAV 凭据失败") from exc
+            # BadStatusLine 等解析异常可能携带包含凭据的原始响应，不能写入诊断或异常链。
+            reason = type(exc).__name__
+            if isinstance(exc, (OSError, KeyError)) and not isinstance(exc, http.client.HTTPException):
+                reason += f": {exc}"
+            raise RuntimeError(f"get_pool_info 获取 WebDAV 凭据失败：{reason}") from None
         return self._webdav_auth
 
     def upload(self, local_path, remote_path):
@@ -397,20 +439,34 @@ class SocatClient:
                    f"Authorization: {auth}\r\nContent-Length: {len(data)}\r\n\r\n"
                    ).encode() + data)
         chunks = []
+        failure = None
         s.settimeout(60)
-        while True:
-            try:
-                data_part = s.recv(65536)
-            except Exception:
-                break
-            if not data_part:
-                break
-            chunks.append(data_part)
-        s.close()
+        try:
+            while True:
+                try:
+                    data_part = s.recv(65536)
+                except OSError as error:
+                    failure = error
+                    break
+                if not data_part:
+                    break
+                chunks.append(data_part)
+        finally:
+            s.close()
         response = b"".join(chunks).decode("utf-8", "replace")
-        status = response.split("\r\n")[0] if "\r\n" in response else response
-        if " 20" not in status and " 201" not in status:
-            raise RuntimeError(f"WebDAV 上传失败 {remote_path}: {status}")
+        status = response.split("\r\n", 1)[0]
+        if "\r\n" not in response:
+            # 没有完整的状态行就不能判断成败; 读响应失败的原因要带出来, 不能只留一个空状态
+            raise RuntimeError("WebDAV 上传失败 %s: 没有收到状态行（%s）"
+                               % (remote_path, failure or "服务器关闭了连接")) from failure
+        match = re.fullmatch(r"(HTTP/1\.[01]) ([0-9]{3})(?: [^\r\n]*)?", status)
+        if not match:
+            raise RuntimeError(f"WebDAV 上传失败 {remote_path}: 无效的 HTTP 状态行")
+        code = int(match[2])
+        if code not in (200, 201, 204):
+            # 不回显服务端提供的任意文本，避免诊断信息包含凭据。
+            reason = http.client.responses.get(code, "未知状态")
+            raise RuntimeError(f"WebDAV 上传失败 {remote_path}: {match[1]} {code} {reason}")
 
 
 def make_client(connection):
@@ -552,14 +608,28 @@ def _deploy_via_socat(plugin, connection, client, archive):
     attempt = uuid.uuid4().hex
     staging = f"/pool0/data/.deploy_staging-{plugin.plugin_id}-{attempt}"
     home_stage = f"/home/u{connection.uid}{staging}"
+    ready = f"MINAS_STAGE_OK_{attempt}"
     completion = f"MINAS_DEPLOY_OK_{attempt}"
+    cleaned = f"MINAS_CLEANUP_OK_{attempt}"
+
+    # socat 不返回远端退出码，每一步都需要本次操作的独立确认行。
+    def run_confirmed(script, marker, timeout):
+        output = client.run_command(script, timeout=timeout)
+        if marker not in output.splitlines():
+            raise RuntimeError(output[-500:] or "未收到完成标记")
+
     # WebDAV 以 u<uid> 身份写入；米家 UID 与系统 UID 不同，按用户名设置属主。
-    client.run_command(
-        f"mkdir -p {shlex.quote(home_stage)} && "
-        f"chown u{connection.uid}:u{connection.uid} {shlex.quote(home_stage)} && "
-        f"chmod 755 {shlex.quote(home_stage)}",
-        timeout=20)
-    client.upload(archive, f"{staging}/{plugin.plugin_id}.zip")
+    setup = (f"mkdir -p {shlex.quote(home_stage)} && "
+             f"chown u{connection.uid}:u{connection.uid} {shlex.quote(home_stage)} && "
+             f"chmod 755 {shlex.quote(home_stage)} && printf '\\n%s\\n' {ready}")
+    try:
+        run_confirmed(setup, ready, timeout=20)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"{plugin.plugin_id} 暂存目录准备未确认，已停止上传（{home_stage}）：{exc}") from exc
+    try:
+        client.upload(archive, f"{staging}/{plugin.plugin_id}.zip")
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"{plugin.plugin_id} 上传失败，暂存目录为 {home_stage}：{exc}") from exc
     print(f"==> 已上传 {plugin.plugin_id}.zip（WebDAV 通道）")
     source = f"{home_stage}/package"
     entry = f"{source}/{plugin.script}"
@@ -572,19 +642,23 @@ def _deploy_via_socat(plugin, connection, client, archive):
               f"export PATH=$PATH:/usr/sbin:/sbin; "
               f"test -f {shlex.quote(entry)}; {install}; printf '\\n%s\\n' {completion}")
     print(f"==> 在 NAS 执行 {plugin.script}（socat 通道）")
-    output = client.run_command(script, timeout=180)
-    # socat does not propagate the remote shell's exit status.
-    if completion not in output.splitlines():
-        raise RuntimeError(f"{plugin.plugin_id} 部署失败，暂存目录为 {home_stage}\n{output[-500:]}")
+    try:
+        run_confirmed(script, completion, timeout=180)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"{plugin.plugin_id} 安装结果未确认，请先检查安装状态再重试。"
+                           f"暂存目录为 {home_stage}：{exc}") from exc
     print(f"✓ {plugin.name} 部署完成")
-    client.run_command(f"rm -rf {shlex.quote(home_stage)}", timeout=20)
+    try:
+        run_confirmed(f"rm -rf {shlex.quote(home_stage)} && printf '\\n%s\\n' {cleaned}", cleaned, timeout=20)
+    except (OSError, RuntimeError) as exc:
+        print(f"警告：{plugin.plugin_id} 已安装，暂存目录清理未确认（{home_stage}）：{exc}", file=sys.stderr)
 
 
 def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(
         description="统一打包并部署本仓库的小米 NAS 插件",
         epilog="直接运行可交互输入连接信息。也可复制 deploy-config.example.json 为 "
-               "deploy-config.json（已被 Git 忽略），填入 host、uid、ssh_key 后运行。",
+               "deploy-config.json（已被 Git 忽略），填入 host、uid 后运行。",
     )
     parser.add_argument("--config", type=Path, help="JSON 配置文件；默认读取仓库根目录的 deploy-config.json")
     parser.add_argument("--host", help="NAS IPv4 地址或主机名")
@@ -594,11 +668,11 @@ def main(argv=None, root=ROOT):
     parser.add_argument("--port", type=int, help="SSH 端口，默认 22")
     parser.add_argument("--transport", choices=("auto", "native", "wsl"), help="SSH 运行环境")
     parser.add_argument("--channel", choices=("auto", "ssh", "socat"),
-                        help="连接通道：ssh（传统 scp+ssh）或 socat（root shell + WebDAV，"
-                             "对固件 dropbear exec bug 免疫）；auto 时 Windows 默认 socat")
+                        help="默认和 auto 在各平台均选 socat（WebDAV 上传）；"
+                             "仅当固件支持 scp 和 SSH 远程执行时指定 ssh")
     parser.add_argument("--shell-port", type=int, help="socat root shell 端口，默认 2323")
     parser.add_argument("--cert-dir", help="mTLS 客户端证书目录（socat 通道用，默认自动搜索 minasCert）")
-    parser.add_argument("--select", help="插件编号或 ID，逗号分隔；也可用 all / none")
+    parser.add_argument("--select", help="插件编号或 ID，逗号分隔；all 部署全部，none 只检查连接和前置条件，不测试上传")
     parser.add_argument("--list", action="store_true", help="只列出可部署插件，不连接 NAS")
     parser.add_argument("--pack-only", type=Path, metavar="ZIP", help="将 --select 指定的单个插件打包，不连接 NAS")
     args = parser.parse_args(argv)
@@ -606,11 +680,13 @@ def main(argv=None, root=ROOT):
     try:
         selection = (args.select or "").strip().lower()
         explicit_id = None
-        if (args.pack_only and not args.list and selection not in ("a", "all", "n", "none")
+        if (not args.list and selection not in ("a", "all", "n", "none")
                 and re.fullmatch(r"[a-z][a-z0-9_-]*", selection)):
             explicit_id = selection
         plugins = discover_plugins(root, only=explicit_id)
-        if not plugins and explicit_id is None:
+        if not plugins:
+            if explicit_id is not None:
+                raise ValueError(f"无效选择：{explicit_id}")
             raise ValueError("未发现带 INFO 和 NAS 部署脚本的插件")
         if args.list:
             print("可部署插件：")
@@ -641,7 +717,12 @@ def main(argv=None, root=ROOT):
             print(f"正在测试 SSH：{connection.user}@{connection.host}:{connection.port} "
                   f"({connection.transport})")
         client.check_connection()
-        selected = select_plugins(plugins, args.select)
+        if explicit_id is not None:
+            selected = plugins
+            plugin = selected[0]
+            print(f"已选择插件 {plugin.name} ({plugin.plugin_id}, {plugin.version})")
+        else:
+            selected = select_plugins(plugins, args.select)
         if not selected:
             print("未选择插件，没有上传或部署任何内容。")
             return 0

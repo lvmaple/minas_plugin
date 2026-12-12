@@ -23,7 +23,12 @@ PLUG_PORT=9302 DOCKER_BIN=$(which docker) python3 httpd.py
 
 ## 部署到 NAS
 
-详见 [DEPLOY.md](./DEPLOY.md)
+从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。只需离线打包时，给 PowerShell 脚本加 `-OnlyPack`。
+
+- Python `python -X utf8 deploy-plugins.py --select dockerctl`
+- PowerShell `.\xiaomi-nas-plugin-dockerctl\deploy\package-and-upload.ps1`
+
+部署前请核对[通道与证书要求](../DEPLOY-PLUGINS.md)，部署后参照 [DEPLOY.md](./DEPLOY.md) 中的验证清单。
 
 开机恢复会先恢复入口与服务配置，再异步启动业务服务，避免恢复服务与业务服务互相等待。恢复过程与其他三个插件共用锁，防止同时覆盖插件列表和 Nginx 配置；该锁不参与正常 Docker 操作。Compose 项目继续保存在 `/data/backup/plugins/dockerctl/compose`。
 

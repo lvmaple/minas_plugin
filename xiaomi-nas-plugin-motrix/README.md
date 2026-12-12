@@ -4,7 +4,14 @@
 
 ## 部署
 
-使用 `deploy/package-and-upload.ps1` 打包、上传并在 NAS 上执行部署；也可只打包。部署脚本要求 root SSH、`/data/docker/docker` 和已拉取的官方镜像。Docker Hub 在本机不可达，GHCR 可用。
+部署前确认 NAS 上已有 `/data/docker/docker` 和上面指定的官方镜像。Docker Hub 在本机不可达，GHCR 可用。
+
+从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。部署时会把 NAS 地址一并传给安装脚本。只需离线打包时，给 PowerShell 脚本加 `-OnlyPack`。
+
+- Python `python -X utf8 deploy-plugins.py --select motrix`
+- PowerShell `.\xiaomi-nas-plugin-motrix\deploy\package-and-upload.ps1`
+
+连接信息、证书和本地依赖见[统一部署说明](../DEPLOY-PLUGINS.md)。只有固件支持 SSH 远程执行和 SCP 上传时，才可显式选择 SSH。
 
 从 NAS 插件图标打开 Motrix。插件首页直接加载官方 Motrix Web 界面，静态资源由插件提供，RPC 请求经 NAS 的插件地址转发。备用的简易任务页保存在 `manager.html`。插件代理在 NAS 端读取 `/data/motrix-server/data/operator-token` 向 Motrix 认证；用户无需查找或输入它，Operator token 也不会传给浏览器。插件接口使用专用随机凭据限制访问。容器的 8080 端口仅绑定 NAS 本机回环地址，不能从局域网直接访问。
 

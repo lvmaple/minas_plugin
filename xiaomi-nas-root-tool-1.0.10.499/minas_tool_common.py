@@ -118,9 +118,44 @@ def split_response(raw):
     return code, head, body
 
 
+def _incomplete(raw, *, eof):
+    """有明确长度或分块时检查完整边界，否则必须收到 EOF，超时和读取错误不能视为结束。"""
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep:
+        return True
+    fields = head.split(b"\r\n", 1)[0].split(b" ", 2)      # HTTP/1.1 204 No Content
+    if len(fields) >= 2 and fields[1] in (b"204", b"304"):  # 没有正文的成功状态
+        return False
+    length = re.search(br"(?im)^content-length:\s*(\d+)\s*$", head)
+    if length:
+        return len(body) < int(length.group(1))
+    if re.search(br"(?im)^transfer-encoding:\s*chunked", head):
+        pos = 0
+        while True:
+            end = body.find(b"\r\n", pos)
+            if end < 0:
+                return True
+            try:
+                size = int(body[pos:end].split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                return True
+            if size == 0:
+                # 零块之后还可能有 trailer，最后的空行才是消息结束位置。
+                return body.find(b"\r\n\r\n", end) < 0
+            data_end = end + 2 + size
+            if size < 0 or body[data_end:data_end + 2] != b"\r\n":
+                return True
+            pos = data_end + 2
+    return not eof
+
+
 def _read_response(sock, timeout):
+    """读到对端关闭连接为止。收到的响应若按自身分帧确定没收全, 以 OSError 报出读取是
+    怎么结束的, 不把半截响应当作完整结果返回。"""
     chunks = []
     idle = 0
+    ended = None
+    eof = False
     sock.settimeout(timeout)
     while True:
         try:
@@ -128,16 +163,23 @@ def _read_response(sock, timeout):
         except socket.timeout:
             # Connection: close 语义下服务器发完才关连接; 超时多为网络慢, 空转三次才放弃
             idle += 1
-            if idle >= 3:
-                break
-            continue
-        except OSError:
-            break
-        if not data:
-            break
-        idle = 0
-        chunks.append(data)
-    return b"".join(chunks)
+            if idle < 3:
+                continue
+            ended = "连续 %d 次等待超时" % idle
+        except OSError as exc:
+            ended = "%s: %s" % (type(exc).__name__, exc)
+        else:
+            if data:
+                idle = 0
+                chunks.append(data)
+                continue
+            eof = True
+            ended = "对端关闭了连接"
+        break
+    raw = b"".join(chunks)
+    if _incomplete(raw, eof=eof):
+        raise OSError("响应不完整, %s" % ended)
+    return raw
 
 
 def dav_path(*parts):
@@ -181,6 +223,19 @@ def foreign_entries(body, allowed):
                   if href.rstrip("/") not in keep)
 
 
+def tls_context(ca, cert, key):
+    """mTLS 用的 SSLContext: 信任 ca 里的 CA 链, 加载客户端证书与私钥。
+
+    Python 3.13 起 create_default_context 默认带 VERIFY_X509_STRICT, 而小米 CA 不满足其中的
+    RFC 5280 一致性要求（basicConstraints 没标 critical）, 每次握手都会失败。这里只关掉这一层
+    检查: CA 链签名、有效期与主机名校验保持默认强度。
+    """
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
 class Nas:
     """一次 mTLS 会话。uid 取自客户端证书 CN（nas.<uid>.<did>.<角色>）。"""
 
@@ -201,29 +256,28 @@ class Nas:
         prefix = match.group(0).decode()
         # 服务器 SNI：nas.<uid>.<did>.<角色>。角色段不在客户端证书里，逐候选做完整校验
         # （含主机名）后取可用值，不关闭主机名校验。
+        self.ctx = tls_context(self.ca, cert, key)
         self.server_name = None
+        last_error = None
         for role in ("0", "00", "1", "2", "20"):
             candidate = "%s.%s" % (prefix, role)
             raw = None
             try:
-                probe = ssl.create_default_context(cafile=self.ca)
-                probe.load_cert_chain(cert, key)
                 raw = socket.create_connection((ip, 443), timeout=8)
-                with probe.wrap_socket(raw, server_hostname=candidate):
+                with self.ctx.wrap_socket(raw, server_hostname=candidate):
                     pass
                 self.server_name = candidate
                 break
-            except Exception:
+            except Exception as exc:
+                last_error = exc
                 if raw is not None:
                     try:
                         raw.close()
                     except OSError:
                         pass
         if not self.server_name:
-            raise ToolError("没有可用的服务器 CN（已试 .0/.00/.1/.2/.20 后缀）")
+            raise ToolError("没有可用的服务器 CN（已试 .0/.00/.1/.2/.20 后缀；最后一次失败: %s）" % last_error)
         self.uid = prefix.split(".")[1]
-        self.ctx = ssl.create_default_context(cafile=self.ca)
-        self.ctx.load_cert_chain(cert, key)
         self._webdav_auth = None
         self.webdav_user = None
 
@@ -231,7 +285,8 @@ class Nas:
         """发一个 HTTP/1.1 请求，返回 (状态码, 正文)。连接层异常以 OSError 抛出。"""
         raw = socket.create_connection((self.ip, port), timeout=timeout)
         try:
-            sock = self.ctx.wrap_socket(raw, server_hostname=self.server_name)
+            # 让读取层区分 TLS 异常断开与正常 EOF，避免接受不确定长度的残缺响应。
+            sock = self.ctx.wrap_socket(raw, server_hostname=self.server_name, suppress_ragged_eofs=False)
         except Exception:
             raw.close()
             raise

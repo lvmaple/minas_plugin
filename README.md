@@ -21,29 +21,36 @@
 
 ## 快速开始
 
-本地需要 Python 3.10 或更新版本。部署需要可连接 NAS 的通道（SSH 或 socat root shell，见[统一部署说明](DEPLOY-PLUGINS.md)）、NAS 的 root 权限，以及米家用户的**数字 UID**（不带 `u` 前缀）。部分插件还有专属前提，例如 Motrix 需要 NAS 上已有对应 Docker 镜像，请先阅读插件说明。
+本地需要 Python 3.10 或更新版本。四个插件的 `deploy/package-and-upload.ps1` 都调用仓库根目录的 `deploy-plugins.py`，共用配置和通道选择。以下命令在仓库根目录执行。
 
-在仓库根目录执行：
+只想查看插件或离线打包时，无需配置 NAS 地址、UID 或证书。
 
 ```powershell
-# 仅查看可部署插件；不会连接 NAS
-python -X utf8 .\deploy-plugins.py --list
-
-# 复制配置模板，填写 host、uid、ssh_key 等本机信息
-Copy-Item .\deploy-config.example.json .\deploy-config.json
-
-# 交互式选择插件并部署
-python -X utf8 .\deploy-plugins.py
-
-# 或直接选择一个或多个插件
-python -X utf8 .\deploy-plugins.py --select sysmon,motrix
+python -X utf8 deploy-plugins.py --list
+.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1 -OnlyPack
 ```
 
-`deploy-config.json` 已被 Git 忽略。也可以用 `--host`、`--uid`、`--ssh-key` 等参数临时覆盖配置；运行 `python -X utf8 deploy-plugins.py --help` 查看完整选项。
+部署前请确认你已有受信任的 NAS 管理通道和管理员权限，并准备好米家用户的数字 UID（不带 `u`）。默认通道 `socat` 需要桌面端客户端证书，以及本机的 Bash、`timeout` 和 `nc`（Windows 需要在 WSL 中提供这些工具）。Motrix 还要求 NAS 上已有对应的 Docker 镜像。
 
-部署支持两种通道：**ssh**（传统 scp+ssh）与 **socat**（root shell + WebDAV mTLS 上传，对固件 dropbear exec bug 免疫，Windows 上 `--channel auto` 默认走此通道；前置条件是 NAS 已开启 socat root shell，可用上面的 SSH 工具完成）。通道细节与配置项见[统一部署说明](DEPLOY-PLUGINS.md)。首次经 SSH 连接 NAS 时，先在相同的 SSH 环境中确认主机密钥。
+```powershell
+# 首次使用可复制配置模板，填写 host 和 uid
+if (-not (Test-Path .\deploy-config.json)) {
+    Copy-Item .\deploy-config.example.json .\deploy-config.json
+}
 
-部署脚本会修改 NAS 的插件目录、注册信息和相关服务。只想检查连接、不上传或安装插件时，可运行 `python -X utf8 deploy-plugins.py --select none`。完整步骤见[统一部署说明](DEPLOY-PLUGINS.md)。
+# 仅检查连接，不上传或安装插件，也无法确认实际上传能否成功
+python -X utf8 deploy-plugins.py --select none
+```
+
+根据需要选择一条命令部署。安装会修改 NAS 上的插件目录、注册信息和相关服务。
+
+| 目标 | 命令 |
+|---|---|
+| 交互选择 | `python -X utf8 deploy-plugins.py` |
+| 指定多个插件 | `python -X utf8 deploy-plugins.py --select sysmon,motrix` |
+| 仅部署 sysmon | `.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1` |
+
+命令行参数优先于 `deploy-config.json`。所有平台在未设置 `channel` 或设为 `auto` 时都使用 `socat`，失败后停止。只有当固件支持 SSH 远程执行和 SCP 上传时，才可显式选择 `ssh`。详见[统一部署说明](DEPLOY-PLUGINS.md)。
 
 ## 仓库结构与开发
 

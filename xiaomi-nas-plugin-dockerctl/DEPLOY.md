@@ -44,7 +44,13 @@
 
 ---
 
-## 部署步骤（真机，UID 示例 <NAS_UID>）
+## 部署到 NAS
+
+在仓库根目录运行 `python -X utf8 deploy-plugins.py --select dockerctl`。PowerShell 入口 `xiaomi-nas-plugin-dockerctl/deploy/package-and-upload.ps1` 调用同一工具，支持 `-OnlyPack` 离线打包。默认通道为 `socat`，通道要求和配置见[统一部署说明](../DEPLOY-PLUGINS.md)。部署完成后可直接跳到[验证清单](#验证清单)。
+
+## 旧版手工部署参考
+
+以下步骤仅供维护已有手工安装时参考，要求可用的 SSH 远程执行和 SCP 上传。原厂固件若只能通过 SSH 认证，请使用上面的统一入口。手工复制文件不会执行统一安装脚本中的开机恢复配置。
 
 ### 1. 上传插件
 
