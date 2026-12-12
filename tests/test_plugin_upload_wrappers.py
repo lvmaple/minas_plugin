@@ -22,23 +22,30 @@ import sys
 
 with Path(__file__).with_name('calls.jsonl').open('a', encoding='utf-8') as log:
     print(json.dumps(sys.argv[1:]), file=log)
-if os.environ['TEST_LOG'] == '1':
-    print('plugin output', flush=True)
-    print('cleanup warning', file=sys.stderr)
+if os.environ.get('TEST_LOG'):
+    print('已选择插件 系统状态', flush=True)
+    print('警告：暂存目录清理未确认', file=sys.stderr)
 sys.exit(int(os.environ['TEST_DEPLOY_EXIT']))
 """
 PARENT = """
 $ErrorActionPreference = "Stop"
+if ($env:TEST_CODEPAGE) {
+    [Console]::OutputEncoding = [Text.Encoding]::GetEncoding([int]$env:TEST_CODEPAGE)
+}
+$initialCodePage = [Console]::OutputEncoding.CodePage
 try {
-    if ($env:TEST_LOG -eq "1") {
+    if ($env:TEST_LOG) {
         $log = & $env:TEST_WRAPPER 2>&1
-        $log | Out-String
+        [IO.File]::WriteAllText($env:TEST_LOG, ($log | Out-String))
         "continued $LASTEXITCODE"
     } else {
         & $env:TEST_WRAPPER
     }
 }
 catch { "caught $LASTEXITCODE"; exit $LASTEXITCODE }
+finally {
+    if ([Console]::OutputEncoding.CodePage -ne $initialCodePage) { exit 83 }
+}
 exit 0
 """
 
@@ -46,7 +53,7 @@ exit 0
 @unittest.skipUnless(SHELLS, "PowerShell is required to exercise the deployment wrappers")
 class PluginUploadWrapperTests(unittest.TestCase):
     def run_wrapper(self, shell, plugin, arguments, expected_options, exit_code=0,
-                    *, via_parent=False, capture_log=False, interpreters=("python", "python3")):
+                    *, via_parent=False, capture_log=False, codepage=None, interpreters=("python", "python3")):
         with tempfile.TemporaryDirectory(prefix="plugin 测试 & ") as temp:
             root = Path(temp)
             plugin_dir = root / ("xiaomi-nas-plugin-" + plugin)
@@ -72,18 +79,23 @@ class PluginUploadWrapperTests(unittest.TestCase):
             workdir = root / "working"
             workdir.mkdir()
             command = ["-Command", PARENT] if via_parent else ["-File", str(wrapper), *arguments]
+            log = root / "captured.log"
             env = dict(os.environ, PATH=os.pathsep.join(paths), TEST_DEPLOY_EXIT=str(exit_code),
-                       TEST_PYTHON=sys.executable, TEST_WRAPPER=str(wrapper), TEST_LOG=str(int(capture_log)))
+                       TEST_PYTHON=sys.executable, TEST_WRAPPER=str(wrapper),
+                       TEST_LOG=str(log) if capture_log else "", TEST_CODEPAGE=str(codepage or ""))
+            # Give the test its own console so changing code pages cannot affect the caller.
             result = subprocess.run(
-                [shell, *options, *command], cwd=workdir, env=env, capture_output=True, timeout=20)
+                [shell, *options, *command], cwd=workdir, env=env, capture_output=True, timeout=20,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             self.assertEqual(result.returncode, exit_code, result)
             if not interpreters:
                 self.assertIn(b"python3", result.stderr)
                 self.assertFalse((root / "calls.jsonl").exists())
                 return
             if via_parent and not exit_code:
-                self.assertIn(b"plugin output", result.stdout)
-                self.assertIn(b"cleanup warning", result.stdout)
+                captured = log.read_text(encoding="utf-8")
+                self.assertIn("已选择插件 系统状态", captured)
+                self.assertIn("警告：暂存目录清理未确认", captured)
                 self.assertIn(b"continued 0", result.stdout)
             elif via_parent:
                 self.assertEqual(result.stdout.strip(), f"caught {exit_code}".encode())
@@ -127,9 +139,11 @@ class PluginUploadWrapperTests(unittest.TestCase):
 
     def test_capturing_logs_keeps_warnings_and_propagates_only_real_failures(self):
         for shell in SHELLS:
-            for code in (0, 17):
-                with self.subTest(shell=shell, exit_code=code):
-                    self.run_wrapper(shell, "sysmon", [], [], exit_code=code, via_parent=True, capture_log=True)
+            for codepage in ((936, 65001) if os.name == "nt" else (None,)):
+                for code in (0, 17):
+                    with self.subTest(shell=shell, codepage=codepage, exit_code=code):
+                        self.run_wrapper(shell, "sysmon", [], [], exit_code=code, via_parent=True,
+                                         capture_log=True, codepage=codepage)
 
     def test_explicit_settings_and_deployment_failure_reach_the_caller(self):
         for shell in SHELLS:
