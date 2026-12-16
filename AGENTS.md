@@ -13,6 +13,12 @@ Each `xiaomi-nas-plugin-*` directory is a deployable plugin. `INFO` holds metada
 
 There is no repository-wide build system or configured formatter/linter.
 
+## Local Artifacts
+
+- Use `test-artifacts/` at the repo root for test output that needs to survive the run, including load-test data, logs, screenshots, and acceptance reports. Use a subdirectory for each run so the outputs stay together.
+- Use `deploy-packages/` at the repo root for deployment ZIPs you need to keep. For example, `python -X utf8 deploy-plugins.py --select dockerctl --pack-only deploy-packages/dockerctl.zip` builds a ZIP locally without connecting to the NAS.
+- Git ignores both directories. Let automatically cleaned scratch files use the test runner's temporary directory. Preserve acceptance records, rollback backups, and useful troubleshooting materials during cleanup.
+
 ## Coding Style & Naming Conventions
 
 Use four spaces in Python and follow surrounding JavaScript, shell, and PowerShell style. Match the `plugin` field in `INFO` to directory name `xiaomi-nas-plugin-<plugin_id>`. Name Python tests `test_*.py` and methods `test_*`. Keep ZIP paths POSIX-style (`/`) on Windows. Avoid hand-editing bundled Motrix files under `src/ui/assets/`.

@@ -40,6 +40,6 @@ python -X utf8 -m unittest discover -s tests -p test_deploy_plugins.py -v
 
 2026-10-26：第 1、8、11 项修复的相关回归共 28 项，已在 Linux/WSL 隔离环境通过，涵盖资源校验失败与部署重跑、真实双向 TLS、地址兜底及恢复失败重试。此次验证未部署到 NAS，也未进行真机开机恢复测试。
 
-出站规则回归执行真实的辅助脚本，Docker 和 `iptables` 使用本地替身，不修改本机或 NAS 的防火墙。尚未做实机冷启动后的下载验证，应确认小型测试下载确实产生数据，而不只是健康接口返回 200。
+出站规则回归执行真实的辅助脚本，Docker 和 `iptables` 使用本地替身，不修改本机或 NAS 的防火墙。2026-12-03 真机重启后（见[挂盘后启动协调](../nas-recovery/README.md)），代理由协调器拉起，其预启动步骤随之执行，规则中的容器地址已随重启更新。2026-12-05 在同一次开机约 47 小时后复核：规则仍只匹配容器当前地址；经正式代理接口新建任务，从外网镜像站实际下载 140,420 字节的文件，内容摘要与 NAS 主机上取得的副本一致，出站规则计数随之增加，样本任务和文件已清除。未覆盖开机之后 Docker 重启、容器地址变化的情形，那时仍需重启 `motrix-web-proxy.service`。
 
 2026-12-13：代理把字符串形式的 RPC 结果包成 JSON，新增回归 `MotrixProxyTests.test_string_rpc_results_are_sent_as_json`，`test_motrix_deploy.py` 共 42 项在 Windows 通过（35 项 Shell 用例按惯例跳过），仓库全量回归 422 项通过（67 项跳过）。真机核对分两步。部署前，把修改后的 `web_proxy.py` 放在 NAS 临时目录，用独立的 Unix socket 运行数秒后删除，已安装的代理未改动。2026-12-14 用 `deploy-plugins.py --select motrix` 重新部署后，已安装的代理和 `/data/backup/plugins/motrix` 里的快照都是新文件，下载容器没有重启；经已安装的代理查询 `query:getTrackerSyncStatus` 得到 `application/json` 的 `"idle"`，`healthz`、`auth/status`、`getTrackerList`、`getDisclaimerState`、`listTasks` 的应答正常，tracker 列表和任务不变，暂存目录已清理。没有从浏览器端打开 Tracker 页面核对。
