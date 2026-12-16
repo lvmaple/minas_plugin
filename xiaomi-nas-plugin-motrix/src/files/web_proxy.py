@@ -4,6 +4,7 @@
 import argparse
 import http.client
 import http.server
+import json
 import os
 from pathlib import Path
 import socketserver
@@ -41,6 +42,19 @@ def rewrite_content(body, content_type, prefix):
         f"Wc=globalThis.location?.origin+`{prefix}`??``,",
     )
     return text.encode("utf-8")
+
+
+def encode_rpc_string(body, content_type, path, status):
+    # Motrix Web parses every RPC answer with response.json(), but motrix-server
+    # sends a string result as bare text/plain.
+    if status != 200 or not path.startswith(("/rpc/query/", "/rpc/command/")):
+        return body, content_type
+    if content_type.split(";")[0].strip().lower() != "text/plain":
+        return body, content_type
+    try:
+        return json.dumps(body.decode("utf-8")).encode("utf-8"), "application/json; charset=utf-8"
+    except UnicodeDecodeError:
+        return body, content_type
 
 
 def make_handler(prefix, upstream_host, upstream_port, public_origin, token_file):
@@ -107,12 +121,15 @@ def make_handler(prefix, upstream_host, upstream_port, public_origin, token_file
                 response = conn.getresponse()
                 body = response.read()
                 content_type = response.getheader("Content-Type", "")
+                body, content_type = encode_rpc_string(body, content_type, self.path, response.status)
                 body = rewrite_content(body, content_type, prefix)
                 self.send_response(response.status)
                 for key, value in response.getheaders():
                     lower = key.lower()
                     if lower in HOP_HEADERS or lower in ("cache-control", "set-cookie"):
                         continue
+                    if lower == "content-type":
+                        value = content_type
                     if lower == "location":
                         if value.startswith(public_origin):
                             value = prefix + value[len(public_origin):]

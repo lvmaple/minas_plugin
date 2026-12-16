@@ -133,6 +133,67 @@ class MotrixProxyTests(unittest.TestCase):
         self.assertEqual(upstream.seen['Referer'], origin + '/')
         self.assertEqual(upstream.seen['Authorization'], 'Bearer fixture-operator')
 
+    def open_gateway(self, upstream_handler):
+        tmp = tempfile.TemporaryDirectory(prefix='motrix-proxy-test-')
+        self.addCleanup(tmp.cleanup)
+        token = Path(tmp.name) / 'operator-token'
+        token.write_text('fixture-operator', encoding='utf-8')
+        upstream = self.serve(upstream_handler)
+        proxy = runpy.run_path(str(PLUGIN / 'src/files/web_proxy.py'))
+        gateway = self.serve(proxy['make_handler']('/plugin/1234/motrix/api/fixture', '127.0.0.1',
+                                                   upstream.server_port, 'http://192.0.2.10:8080', token))
+        client = http.client.HTTPConnection('127.0.0.1', gateway.server_port, timeout=4)
+        self.addCleanup(client.close)
+        return client
+
+    def test_string_rpc_results_are_sent_as_json(self):
+        quoted = '带 "引号"\n下一行'
+        strings = [('/rpc/query/query:getTrackerSyncStatus', 'idle'),
+                   ('/rpc/query/query:fixtureEmpty', ''),
+                   ('/rpc/command/command:fixture', quoted)]
+        untouched = [('POST', '/rpc/query/query:getSettings', 200, 'application/json; charset=utf-8',
+                      b'{"language":"zh-CN"}'),
+                     ('POST', '/rpc/query/query:fixtureUnavailable', 503, 'text/plain; charset=utf-8',
+                      b'engine unavailable'),
+                     ('POST', '/api/fixture', 200, 'text/plain; charset=utf-8', b'plain'),
+                     ('GET', '/rpc/auth/status', 200, 'application/json; charset=utf-8', b'{"authed":true}')]
+        answers = {(method, path): (status, content_type, body)
+                   for method, path, status, content_type, body in untouched}
+        answers.update({('POST', path): (200, 'text/plain; charset=utf-8', value.encode('utf-8'))
+                        for path, value in strings})
+        answers[('GET', '/')] = (200, 'text/html; charset=utf-8', b'<link href="/assets/a.css"></body>')
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.answer()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.answer()
+
+            def answer(self):
+                status, content_type, body = answers[(self.command, self.path)]
+                self.send_response(status)
+                self.send_header('Content-Type', content_type)
+                self.end_headers()
+                self.wfile.write(body)
+
+        client = self.open_gateway(Upstream)
+
+        def fetch(method, path):
+            client.request(method, path, b'{"args":[]}' if method == 'POST' else None,
+                           {'Content-Type': 'application/json'})
+            response = client.getresponse()
+            return response.status, response.getheader('Content-Type'), response.read()
+
+        for path, value in strings:
+            self.assertEqual(fetch('POST', path),
+                             (200, 'application/json; charset=utf-8', json.dumps(value).encode('utf-8')))
+        for method, path, status, content_type, body in untouched:
+            self.assertEqual(fetch(method, path), (status, content_type, body))
+        self.assertEqual(fetch('GET', '/')[:2], (200, 'text/html; charset=utf-8'))
+        self.assertIn(b'href="/plugin/1234/motrix/api/fixture/assets/a.css"', fetch('GET', '/')[2])
+
 
 @unittest.skipIf(os.name == 'nt', 'shell fixtures run on Linux or WSL')
 class MotrixRestoreTests(unittest.TestCase):
