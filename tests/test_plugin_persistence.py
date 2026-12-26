@@ -342,6 +342,91 @@ exit 0''')
                 self.assertFalse(self.home(plugin).exists())
                 self.assertNotIn(plugin, json.loads(self.list_file.read_text()))
 
+    def fail_motrix_stop(self):
+        self.assertEqual(self.restore('motrix').returncode, 0)
+        (self.root / 'etc/systemd/system/motrix-restore.service').touch()
+        docker = self.root / 'data/docker/docker'
+        docker.write_text('''#!/bin/sh
+echo "docker $*" >> "$TEST_COMMANDS"
+case "$1" in
+    stop) exit 1 ;;
+    ps)
+        case "$*" in *'name=^/motrix-server$'*) ;; *) exit 2 ;; esac
+        case "$TEST_DOCKER_STATE" in
+            missing) exit 0 ;;
+            running) echo abc123; exit 0 ;;
+        esac ;;
+esac
+exit 1
+''')
+        self.log.write_text('')
+
+    def test_missing_motrix_container_is_already_stopped(self):
+        self.fail_motrix_stop()
+        marker = self.backup('motrix') / 'owner/inactive'
+        for action in ('stop', 'disable', 'postuninstall'):
+            out = self.lifecycle('motrix', action, TEST_DOCKER_STATE='missing')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(marker.is_dir(), action != 'stop')
+        for unit in ('motrix-web-proxy.service', 'motrix-restore.service'):
+            self.assertFalse((self.root / 'etc/systemd/system' / unit).exists())
+        self.assertIn('daemon-reload', self.log.read_text().splitlines())
+
+    def test_motrix_stop_failure_is_reported_after_unit_cleanup(self):
+        self.fail_motrix_stop()
+        for action, state in (('disable', 'running'), ('postuninstall', 'offline')):
+            with self.subTest(action=action):
+                self.log.write_text('')
+                out = self.lifecycle('motrix', action, TEST_DOCKER_STATE=state)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertTrue((self.backup('motrix') / 'owner/inactive').is_dir())
+                calls = self.log.read_text().splitlines()
+                for unit in ('motrix-web-proxy.service', 'motrix-restore.service'):
+                    self.assertIn('disable ' + unit, calls)
+                    self.assertEqual((self.root / 'etc/systemd/system' / unit).exists(), action == 'disable')
+                self.assertEqual('daemon-reload' in calls, action == 'postuninstall')
+
+    def test_uninstall_continues_after_service_or_restore_stop_failure(self):
+        for plugin, failed in (('sysmon', 'sysmon.service'), ('pcbackup', 'pcbackup-restore.service'),
+                               ('motrix', 'motrix-web-proxy.service')):
+            with self.subTest(plugin=plugin):
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                units = self.root / 'etc/systemd/system'
+                service = 'motrix-web-proxy' if plugin == 'motrix' else plugin
+                (units / f'{plugin}-restore.service').touch()
+                logdir = self.root / 'tmp' / plugin
+                if plugin != 'motrix':
+                    logdir.mkdir(exist_ok=True)
+                self.stub('systemctl', '''echo "$*" >> "$TEST_COMMANDS"
+if [ "$*" = "stop $TEST_FAILED_UNIT" ]; then exit 1; fi
+if [ "$1" = show ]; then echo active; fi
+exit 0''')
+                self.log.write_text('')
+                out = self.lifecycle(plugin, 'postuninstall', TEST_FAILED_UNIT=failed)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertTrue((self.backup(plugin) / 'owner/inactive').is_dir())
+                calls = self.log.read_text().splitlines()
+                if plugin == 'motrix':
+                    self.assertIn('docker stop motrix-server', calls)
+                else:
+                    self.assertFalse(logdir.exists())
+                for unit in (f'{service}.service', f'{plugin}-restore.service'):
+                    self.assertIn('stop ' + unit, calls)
+                    self.assertIn('disable ' + unit, calls)
+                    self.assertFalse((units / unit).exists())
+                self.assertEqual(calls[-1], 'daemon-reload')
+
+    def test_inactive_unit_does_not_block_uninstall(self):
+        self.assertEqual(self.restore('dockerctl').returncode, 0)
+        self.stub('systemctl', '''echo "$*" >> "$TEST_COMMANDS"
+case "$1" in stop) exit 5 ;; show) echo inactive ;; esac
+exit 0''')
+        self.log.write_text('')
+        out = self.lifecycle('dockerctl', 'disable', PLUG_ACTION='uninstall')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('disable dockerctl-restore.service', self.log.read_text().splitlines())
+        self.assertFalse((self.root / 'etc/systemd/system/dockerctl.service').exists())
+
     def test_owner_disable_survives_registration_loss_and_explicit_enable_reverses_it(self):
         for plugin in self.scripts:
             with self.subTest(plugin=plugin):
