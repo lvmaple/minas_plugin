@@ -203,6 +203,36 @@ exit 0''')
                        *args, *command]
         return subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
 
+    def test_sysmon_manual_upgrade_uses_installed_or_legacy_layout_without_environment(self):
+        home = self.home('sysmon')
+        unit = self.root / 'etc/systemd/system/sysmon.service'
+        env = {k: v for k, v in self.env.items() if not k.startswith('PLUG_')}
+        for layout in ('src', 'legacy'):
+            with self.subTest(layout=layout):
+                if layout == 'legacy':
+                    (home / 'src/files').rename(home / 'files')
+                files = home / 'src/files' if layout == 'src' else home / 'files'
+                self.log.write_text('')
+                result = subprocess.run(['sh', 'scripts/control', 'upgrade'], cwd=home,
+                                        env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('restart sysmon.service', self.log.read_text().splitlines())
+                self.assertIn(f'ExecStart=/usr/bin/python3 {files}/httpd.py', unit.read_text())
+
+    def test_sysmon_manual_uninstall_stops_service_and_blocks_restore(self):
+        self.assertEqual(self.restore('sysmon').returncode, 0)
+        self.log.write_text('')
+        out = self.lifecycle('sysmon', 'uninstall')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('stop sysmon.service', self.log.read_text().splitlines())
+        self.assertTrue((self.backup('sysmon') / 'owner/inactive').is_dir())
+        for unit in ('sysmon.service', 'sysmon-restore.service'):
+            self.assertFalse((self.root / 'etc/systemd/system' / unit).exists())
+        self.assertNotEqual(self.lifecycle('sysmon', 'upgrade').returncode, 0)
+        self.log.write_text('')
+        self.assertEqual(self.restore('sysmon').returncode, 0)
+        self.assertEqual(self.log.read_text(), '')
+
     def test_plugincenter_update_cleanup_preserves_the_existing_recovery_policy(self):
         for plugin in self.scripts:
             with self.subTest(plugin=plugin):

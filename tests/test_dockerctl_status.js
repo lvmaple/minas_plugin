@@ -65,7 +65,7 @@ test('Docker status distinguishes offline, empty and a single failed query acros
 });
 
 // Exercise the actual card handlers against a one-row list, with no live Docker requests.
-async function actions({ state = 'running', image, stopOK = true } = {}) {
+async function actions({ state = 'running', image, stopOK = true, projects } = {}) {
   const nodes = new Map(), posts = [];
   function element(id) {
     if (!nodes.has(id)) {
@@ -103,18 +103,39 @@ async function actions({ state = 'running', image, stopOK = true } = {}) {
       data.items.push({ ID: 'abc', Names: 'demo', State: state });
     } else if (endpoint === 'images' && image) {
       data.items.push(image);
-    } else if (endpoint === 'info') data = { docker_connected: true };
+    } else if (endpoint === 'compose') data.items = projects;
+    else if (endpoint === 'info') data = { docker_connected: true };
     return { ok: true, json: async () => data };
   }
   vm.runInNewContext(source, {
     window: { location: { pathname: '/plugin/123/dockerctl/index.html' } },
-    document: { getElementById: element, querySelectorAll: () => [] },
+    document: { getElementById: element, querySelectorAll: s => s === '.tab' ? [element('deploy-tab')] : [] },
     fetch, confirm: () => true, setTimeout() {}, clearTimeout() {}, setInterval() {}
   });
   if (image) element('btn-refresh').click();
+  if (projects) {
+    element('deploy-tab').innerHTML = 'data-view="deploy"';
+    element('deploy-tab').click();
+  }
   await settle();
   return { element, posts };
 }
+
+test('a Compose query failure is distinct from a project with no running services', async () => {
+  const { element } = await actions({ projects: [
+    { name: 'unavailable', error: 'bad <config>', services: [] },
+    { name: 'stopped', services: [] },
+    { name: 'active', services: [{ ID: 'abc' }] }
+  ] });
+  const html = element('compose-list').innerHTML;
+  assert.match(html, /查询失败/);
+  assert.match(html, /bad &lt;config&gt;/);
+  assert.equal(html.match(/0 个服务/g)?.length, 1);
+  assert.match(html, /1 个服务/);
+  for (const action of ['down', 'rmproj']) {
+    assert.equal(html.split('data-act="' + action + '"').length - 1, 3);
+  }
+});
 
 test('namespaced tags and dangling images are removed by JSON reference without force', async () => {
   const ID = 'sha256:' + 'b'.repeat(64);

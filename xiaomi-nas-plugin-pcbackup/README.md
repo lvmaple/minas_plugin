@@ -134,6 +134,10 @@ PowerShell 可用 `-NasIp`、`-Uid` 和 `-Channel` 覆盖配置。加 `-OnlyPack
 nginx 规则插在 `location /plugin` **之前**，并带 `client_max_body_size 256m`
 （分块上传必需）。
 
+### 手工启停
+
+在 NAS 的 `/home/u<uid>/plugin/pcbackup` 目录中执行 `sh src/files/server.sh status`。将 `status` 换为 `start`、`stop` 或 `restart` 可控制服务。已安装的服务由 systemd 管理，命令失败会返回非零状态。独立运行时仍使用 PID 文件。请在备份空闲时停止或重启服务，已禁用的插件需要先通过 `scripts/control enable` 重新启用。
+
 ## 使用
 
 1. 杀掉米家 App / 桌面端重进 → 应用市场 → **PC 备份**

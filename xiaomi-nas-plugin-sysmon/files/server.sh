@@ -1,20 +1,21 @@
 #!/bin/sh
-# sysmon 服务控制脚本 — 供 scripts/control 与 systemd 委托调用
+# 手工维护入口，已安装的服务由 systemd 管理。
 PLUGIN_NAME="sysmon"
+SERVICE="$PLUGIN_NAME.service"
+UNIT="/etc/systemd/system/$SERVICE"
 PORT="${PLUG_PORT:-9301}"
 PIDFILE="/tmp/${PLUGIN_NAME}/server.pid"
 LOGFILE="/tmp/${PLUGIN_NAME}/server.log"
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 HTTPD="${BASE_DIR}/httpd.py"
 
-mkdir -p "/tmp/${PLUGIN_NAME}"
-
 start() {
+  mkdir -p "/tmp/${PLUGIN_NAME}"
   if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     echo "already running"
     return 0
   fi
-  nohup python3 "$HTTPD" >>"$LOGFILE" 2>&1 &
+  PLUG_PORT="$PORT" nohup python3 "$HTTPD" >>"$LOGFILE" 2>&1 &
   echo $! > "$PIDFILE"
   echo "started"
 }
@@ -28,7 +29,8 @@ stop() {
 }
 
 status() {
-  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+  if systemctl is-active --quiet "$SERVICE" 2>/dev/null ||
+     { [ ! -f "$UNIT" ] && [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }; then
     echo "running"
     return 0
   fi
@@ -42,7 +44,16 @@ restart() {
 }
 
 case "$1" in
-  start|stop|status|restart) "$1" ;;
+  status) status ;;
+  start|stop|restart)
+    if [ "$1" != stop ] && [ -d "/data/backup/plugins/$PLUGIN_NAME/owner/inactive" ]; then
+      echo "$PLUGIN_NAME is disabled" >&2
+      exit 1
+    fi
+    if [ -f "$UNIT" ] || systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+      exec systemctl "$1" "$SERVICE"
+    fi
+    "$1" ;;
   *)
     echo "Usage: $0 {start|stop|status|restart}"
     exit 1

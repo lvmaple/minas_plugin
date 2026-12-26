@@ -36,6 +36,9 @@
 | POST | `/api/images/:id/remove` | 兼容原有客户端，带斜杠的镜像名请使用上面的接口 |
 | **POST** | **`/api/deploy/run`** | **部署容器（表单模式）** |
 | **POST** | **`/api/deploy/compose`** | **部署 Compose 项目** |
+| GET | `/api/compose` | 查询 Compose 项目和服务，单个项目查询失败时返回该项目的 `error` |
+| POST | `/api/compose/:name/down` | 停止项目，保留 YAML |
+| POST | `/api/compose/:name/remove` | 停止并删除项目，停止失败时保留配置 |
 | GET | `/api/volumes` | 存储卷列表 |
 | POST | `/api/volumes` | 创建存储卷 |
 | POST | `/api/volumes/:name/remove` | 删除存储卷 |
@@ -48,6 +51,8 @@
 ## 部署到 NAS
 
 在仓库根目录运行 `python -X utf8 deploy-plugins.py --select dockerctl`。PowerShell 入口 `xiaomi-nas-plugin-dockerctl/deploy/package-and-upload.ps1` 调用同一工具，支持 `-OnlyPack` 离线打包。默认通道为 `socat`，通道要求和配置见[统一部署说明](../DEPLOY-PLUGINS.md)。部署完成后可直接跳到[验证清单](#验证清单)。
+
+使用 Compose 时，请确认 `dockerctl.service` 的运行环境可执行 `docker compose version`，或能从 `PATH` 找到独立版 `docker-compose`。部署、查询、停止和删除都优先使用前者。独立版通过 `ps -q` 查询容器，项目列表中的 `services` 每项仅包含 `ID`。部署失败时保留原配置，控制台不会换用另一条命令重复部署。
 
 ## 旧版手工部署参考
 

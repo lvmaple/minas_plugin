@@ -837,10 +837,10 @@ function loadComposeList(){
     var items = d.items || [];
     if(!items.length){ box.innerHTML = '<div class="empty">暂无 Compose 项目</div>'; return; }
     box.innerHTML = items.map(function(x){
-      var svc = (x.services || []).length;
+      var status = x.error ? "查询失败，"+esc(x.error) : (x.services || []).length+" 个服务";
       return '<div class="c-card" data-proj="'+esc(x.name)+'">'+
         '<div class="row1"><span class="cname">'+esc(x.name)+"</span></div>"+
-        '<div class="meta"><span class="chip">'+svc+" 个服务</span></div>"+
+        '<div class="meta"><span class="chip">'+status+"</span></div>"+
         '<div class="actions">'+
         '<button class="btn btn-sm btn-warn" data-act="down">停止</button>'+
         '<button class="btn btn-sm btn-danger" data-act="rmproj">删除</button>'+

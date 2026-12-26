@@ -1,5 +1,8 @@
 #!/bin/sh
 # pcbackup 服务控制脚本（start/stop/status/restart）
+PLUGIN_NAME="pcbackup"
+SERVICE="$PLUGIN_NAME.service"
+UNIT="/etc/systemd/system/$SERVICE"
 PORT="${PLUG_PORT:-9303}"
 PIDFILE="/tmp/pcbackup/server.pid"
 LOGDIR="/tmp/pcbackup"
@@ -21,8 +24,8 @@ stop() {
 }
 
 status() {
-  if { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; } || \
-     systemctl is-active --quiet pcbackup.service 2>/dev/null; then
+  if systemctl is-active --quiet "$SERVICE" 2>/dev/null ||
+     { [ ! -f "$UNIT" ] && [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }; then
     echo "running"; exit 0
   else
     echo "stopped"; exit 1
@@ -32,6 +35,15 @@ status() {
 restart() { stop; sleep 1; start; }
 
 case "$1" in
-  start|stop|status|restart) "$1" ;;
+  status) status ;;
+  start|stop|restart)
+    if [ "$1" != stop ] && [ -d "/data/backup/plugins/$PLUGIN_NAME/owner/inactive" ]; then
+      echo "$PLUGIN_NAME is disabled" >&2
+      exit 1
+    fi
+    if [ -f "$UNIT" ] || systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+      exec systemctl "$1" "$SERVICE"
+    fi
+    "$1" ;;
   *) echo "Usage: $0 {start|stop|status|restart}"; exit 1 ;;
 esac

@@ -25,7 +25,10 @@ class ComposeUpdateTests(unittest.TestCase):
         backend.COMPOSE_DIR = str(root / "compose")
         backend.OPS_LOG_PATH = str(root / "ops.log")
         self.commands = []
+        self.calls = []
         self.standalone_only = False
+        self.standalone_missing = False
+        self.fail_down = False
         docker = patch.object(backend.subprocess, "run", side_effect=self.compose_command)
         docker.start()
         self.addCleanup(docker.stop)
@@ -36,11 +39,25 @@ class ComposeUpdateTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def compose_command(self, args, **kwargs):
+        plugin = args[0] != "docker-compose"
+        if args[1:] == ["compose", "version"]:
+            return subprocess.CompletedProcess(args, int(self.standalone_only), "v2", "")
+        self.calls.append(args)
+        if self.standalone_only and plugin:
+            return subprocess.CompletedProcess(args, 1, "", "compose unavailable")
+        if self.standalone_missing and not plugin:
+            raise FileNotFoundError("docker-compose")
+        if "ps" in args:
+            if plugin:
+                return subprocess.CompletedProcess(args, 0, '{"ID":"abc","Service":"app"}\n', "")
+            if "-q" not in args or "--format" in args:
+                return subprocess.CompletedProcess(args, 1, "", "unknown flag --format")
+            return subprocess.CompletedProcess(args, 0, "abc\ndef\n", "")
         path = Path(args[args.index("-f") + 1])
         config = path.read_text(encoding="utf-8")
         self.commands.append((args[0], path, config))
-        if self.standalone_only and args[0] != "docker-compose":
-            return subprocess.CompletedProcess(args, 1, "", "compose unavailable")
+        if self.fail_down and "down" in args:
+            return subprocess.CompletedProcess(args, 1, "", "down failed")
         if config == "services: [":
             return subprocess.CompletedProcess(args, 1, "", "invalid YAML")
         return subprocess.CompletedProcess(args, 0, "ok", "")
@@ -50,6 +67,53 @@ class ComposeUpdateTests(unittest.TestCase):
         request = Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with urlopen(request, timeout=3) as response:
             return json.load(response)
+
+    def projects(self):
+        with urlopen(f"http://127.0.0.1:{self.server.server_port}/api/compose", timeout=3) as response:
+            return json.load(response)["items"]
+
+    def test_standalone_project_list_down_and_remove(self):
+        self.standalone_only = True
+        config = "services:\n  app:\n    image: local/app:1\n"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=config)["ok"])
+        services = self.projects()[0]["services"]
+        stopped = self.post("compose/demo/down")
+        removed = self.post("compose/demo/remove")
+        self.assertEqual(([s["ID"] for s in services], stopped["ok"], removed["ok"]),
+                         (["abc", "def"], True, True))
+        self.assertEqual(self.projects(), [])
+        prefix = ["docker-compose", "-p", "demo", "-f", str(self.config)]
+        self.assertEqual(self.calls, [prefix + args for args in (
+            ["up", "-d"], ["ps", "-q"], ["down"], ["down", "--remove-orphans"])])
+
+    def test_available_plugin_keeps_service_details_and_does_not_retry_invalid_yaml(self):
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml="services: {}")["ok"])
+        self.assertEqual(self.projects()[0]["services"], [{"ID": "abc", "Service": "app"}])
+        self.assertFalse(self.post("deploy/compose", name="demo", yaml="services: [")["ok"])
+        self.assertEqual([args[0] for args in self.calls], [backend.DOCKER_BIN] * 3)
+
+    def test_failed_standalone_remove_preserves_config_and_reports_error(self):
+        self.standalone_only = True
+        config = "services: {}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=config)["ok"])
+        self.fail_down = True
+        failed = self.post("compose/demo/remove")
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["error"], "down failed")
+        self.assertEqual(self.config.read_text(encoding="utf-8"), config)
+
+    def test_missing_both_commands_reports_project_error_and_keeps_config(self):
+        config = "services: {}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=config)["ok"])
+        self.standalone_only = self.standalone_missing = True
+        project = self.projects()[0]
+        self.assertIn("docker-compose", project["error"])
+        for route in ("deploy/compose", "compose/demo/down", "compose/demo/remove"):
+            with self.subTest(route=route):
+                result = self.post(route, name="demo", yaml="services: []")
+                self.assertFalse(result["ok"])
+                self.assertIn("docker-compose", result["error"])
+                self.assertEqual(self.config.read_text(encoding="utf-8"), config)
 
     def test_failed_update_preserves_project_for_stop_and_remove(self):
         original = "services:\n  app:\n    image: local/app:1\n"

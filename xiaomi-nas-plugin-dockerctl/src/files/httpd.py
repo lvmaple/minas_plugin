@@ -31,23 +31,7 @@ def _compose_lock(name):
         return _COMPOSE_LOCKS.setdefault(name, threading.Lock())
 
 
-def _compose_up(name, yml_path):
-    args = ["-p", name, "-f", yml_path, "up", "-d"]
-    result = run_docker(["compose", *args], timeout=120)
-    if result[0] == 0:
-        return result
-    try:
-        standalone = subprocess.run(["docker-compose", *args], capture_output=True,
-                                    text=True, errors="replace", timeout=120)
-        return standalone.returncode, standalone.stdout, standalone.stderr
-    except FileNotFoundError:
-        return result  # Keep the original Docker error.
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, "", str(exc)
-
-
-def run_docker(args, timeout=TIMEOUT, *, merge_stderr=False):
-    cmd = [DOCKER_BIN] + args
+def _run_cli(cmd, timeout, *, merge_stderr=False):
     try:
         # docker logs forwards both container streams. Merge them as they arrive.
         stderr = subprocess.STDOUT if merge_stderr else subprocess.PIPE
@@ -59,9 +43,24 @@ def run_docker(args, timeout=TIMEOUT, *, merge_stderr=False):
     except subprocess.TimeoutExpired:
         return 1, "", "timeout"
     except FileNotFoundError:
-        return 1, "", f"docker binary not found: {DOCKER_BIN}"
+        return 1, "", f"docker binary not found: {cmd[0]}"
     except Exception as e:
         return 1, "", str(e)
+
+
+def run_docker(args, timeout=TIMEOUT, *, merge_stderr=False):
+    return _run_cli([DOCKER_BIN, *args], timeout, merge_stderr=merge_stderr)
+
+
+def _compose_cli():
+    # Check availability before running a project operation. An invalid YAML or
+    # failed deployment must not be retried with a different Compose binary.
+    code, _, _ = run_docker(["compose", "version"], timeout=10)
+    return [DOCKER_BIN, "compose"] if code == 0 else ["docker-compose"]
+
+
+def _run_compose(cli, name, yml_path, args, timeout):
+    return _run_cli([*cli, "-p", name, "-f", yml_path, *args], timeout)
 
 
 def run_docker_input(args, data, timeout=30):
@@ -865,10 +864,10 @@ class Handler(BaseHTTPRequestHandler):
             with _compose_lock(proj):
                 if not os.path.isfile(yml_path):
                     self._json({"error": "project not found"}, 404); return
-                args = ["compose", "-p", proj, "-f", yml_path, "down"]
+                args = ["down"]
                 if action == "remove":
                     args.append("--remove-orphans")
-                code, out, err = run_docker(args, timeout=60)
+                code, out, err = _run_compose(_compose_cli(), proj, yml_path, args, timeout=60)
                 if action == "remove" and code == 0:
                     shutil.rmtree(proj_dir, ignore_errors=True)
             log_op("Compose " + action, proj, code == 0, err if code else "")
@@ -992,7 +991,7 @@ class Handler(BaseHTTPRequestHandler):
             os.replace(candidate, yml_path)
             code = 1
             try:
-                code, out, err = _compose_up(name, yml_path)
+                code, out, err = _run_compose(_compose_cli(), name, yml_path, ["up", "-d"], timeout=120)
                 return code, out, err
             finally:
                 if code != 0:
@@ -1004,13 +1003,23 @@ class Handler(BaseHTTPRequestHandler):
     def _list_compose(self):
         if not os.path.isdir(COMPOSE_DIR):
             return []
+        cli = _compose_cli()
+        # Compose v1 has no ps --format. Its quiet mode returns one ID per line.
+        standalone = cli == ["docker-compose"]
+        args = ["ps", "-q"] if standalone else ["ps", "--format", "{{json .}}"]
         items = []
         for d in sorted(os.listdir(COMPOSE_DIR)):
             yml = os.path.join(COMPOSE_DIR, d, "docker-compose.yml")
             if os.path.isfile(yml):
-                code, out, err = run_docker(["compose", "-p", d, "ps", "--format", "{{json .}}"], timeout=10)
-                services = parse_json_list(out) if code == 0 else []
-                items.append({"name": d, "path": yml, "services": services})
+                code, out, err = _run_compose(cli, d, yml, args, timeout=10)
+                project = {"name": d, "path": yml, "services": []}
+                if code:
+                    project["error"] = err or "Compose 项目查询失败"
+                elif standalone:
+                    project["services"] = [{"ID": line.strip()} for line in out.splitlines() if line.strip()]
+                else:
+                    project["services"] = parse_json_list(out)
+                items.append(project)
         return items
 
 
