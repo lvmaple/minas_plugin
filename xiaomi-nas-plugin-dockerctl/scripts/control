@@ -1,9 +1,4 @@
 #!/bin/sh
-# Leave confirmed platform boot callbacks to the existing recovery service.
-if [ "${1:-}" = enable ] && [ "$(id -u)" != 0 ]; then
-    boot_context="$(dirname "$0")/plugincenter-boot.sh"
-    if [ -r "$boot_context" ] && /bin/sh "$boot_context" "${PPID:-}"; then exit 0; fi
-fi
 PLUGIN_NAME="dockerctl"
 # PLUG_SRC_DIR points at src/ (provided by the platform on install);
 # fall back to the in-repo / on-device layout relative to this script.
@@ -28,11 +23,9 @@ _start() {
     echo $! > "$LOGDIR/server.pid"
 }
 
-_stop() {
-    [ -f "/etc/systemd/system/${PLUGIN_NAME}.service" ] && \
-        systemctl stop "${PLUGIN_NAME}.service" 2>/dev/null
-    [ -f "$LOGDIR/server.pid" ] && { kill "$(cat "$LOGDIR/server.pid")" 2>/dev/null; rm -f "$LOGDIR/server.pid"; }
-}
+lifecycle="$(dirname "$0")/plugin-lifecycle.sh"
+[ -f "$lifecycle" ] || lifecycle="$(dirname "$0")/../../nas-recovery/plugin-lifecycle.sh"
+. "$lifecycle"
 
 case "$1" in
     preinstall)  mkdir -p "$LOGDIR"; exit 0 ;;
@@ -42,6 +35,7 @@ case "$1" in
 [Unit]
 Description=${PLUGIN_NAME} service
 After=network.target
+ConditionPathExists=!$inactive
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 ${HTTPD}
@@ -59,27 +53,14 @@ UNIT
         systemctl enable "${PLUGIN_NAME}.service"
         [ "${PLUG_SKIP_SERVICE_START:-0}" = 1 ] && exit 0
         _start; exit $? ;;
-    enable|start)  _start; exit $? ;;
+    start)  _start; exit $? ;;
     restart)  _stop; _start; exit $? ;;
-    disable|stop)
-        [ "$PLUG_ACTION" = "uninstall" ] && {
-            systemctl disable "${PLUGIN_NAME}.service" 2>/dev/null
-            rm -f "/etc/systemd/system/${PLUGIN_NAME}.service"
-            systemctl daemon-reload
-        }
-        _stop; exit 0 ;;
     status)
         if [ -f "$LOGDIR/server.pid" ] && kill -0 "$(cat "$LOGDIR/server.pid")" 2>/dev/null; then
             echo "running"; exit 0
         fi
         systemctl is-active --quiet "${PLUGIN_NAME}.service" 2>/dev/null && { echo "running"; exit 0; }
         echo "stopped"; exit 1 ;;
-    preuninstall)  _stop; exit 0 ;;
-    postuninstall)
-        systemctl disable "${PLUGIN_NAME}.service" 2>/dev/null
-        rm -f "/etc/systemd/system/${PLUGIN_NAME}.service"
-        systemctl daemon-reload 2>/dev/null
-        rm -rf "$LOGDIR"; exit 0 ;;
     preupgrade|postupgrade) exit 0 ;;
     *) exit 0 ;;
 esac

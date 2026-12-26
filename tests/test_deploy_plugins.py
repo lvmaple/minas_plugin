@@ -44,6 +44,7 @@ class DeployPluginsTests(unittest.TestCase):
                 self.assertIn(plugin.script, names)
                 self.assertEqual(names.count('deploy/boot_registration.py'), 1)
                 self.assertEqual(names.count('deploy/plugincenter-boot.sh'), 1)
+                self.assertEqual(names.count('deploy/plugin-lifecycle.sh'), 1)
                 self.assertTrue(all("\\" not in name and not name.startswith("/")
                                     for name in names))
                 self.assertFalse(any("__pycache__" in name or name.endswith(".pyc")
@@ -139,7 +140,7 @@ class DeployPluginsTests(unittest.TestCase):
             (selected / 'deploy').mkdir(parents=True)
             (selected / 'INFO').write_text('{"plugin": "sysmon"}', encoding='utf-8')
             (selected / 'deploy/deploy2.sh').write_text('#!/bin/sh\n', encoding='utf-8')
-            filenames = ('boot_registration.py', 'plugincenter-boot.sh')
+            filenames = ('boot_registration.py', 'plugincenter-boot.sh', 'plugin-lifecycle.sh')
             for name in filenames:
                 (selected / 'deploy' / name).write_text('# stale local bootstrap\n', encoding='utf-8')
             archive = root / 'sysmon.zip'

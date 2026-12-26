@@ -166,7 +166,8 @@ for path in files:
         # Completed HTTP tasks drop out of aria2's file list after finish, so
         # GetTaskFiles returns [] and the inspector file pane shows "0 files"
         # even though finalPath still points at the downloaded blob. Synthesize
-        # one row from the task record when the engine list is empty.
+        # one row only for known single-file tasks or direct HTTP/FTP downloads.
+        # A multi-file task's finalName may be a directory and its size a total.
         task_files_marker = (
             "{files:a}=GB(e.id,i),o=e.bt?.selectedFiles??[]"
         )
@@ -175,7 +176,8 @@ for path in files:
         task_files_fallback = (
             "{files:_tf}=GB(e.id,i),"
             "a=(_tf&&_tf.length?_tf:"
-            "(e.finalName||e.filename?"
+            "((e.fileCount===1||(!(e.fileCount>1)&&(e.type===tp.Http||e.type===tp.Ftp)))"
+            "&&(e.finalName||e.filename)?"
             "[{index:0,path:e.finalName||e.filename,"
             "size:e.sizeWhenDone||e.totalBytes||0,selected:!0,"
             "completedBytes:e.downloadedBytes||0}]:_tf||[]))"

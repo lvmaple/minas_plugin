@@ -265,7 +265,7 @@ with open('/run/lock/minas-plugin-restore.lock', 'a') as lock:
             shutil.copyfile(entry_file, staged_snapshot / entry_file.name)
             listing = json.loads(list_path.read_text(encoding='utf-8')) if list_path.is_file() else {}
             listing['motrix'] = entry
-            write_json = runpy.run_path(str(boot_registration))['write_json']
+            registration = runpy.run_path(str(boot_registration))
             list_path.parent.mkdir(parents=True, exist_ok=True)
 
             for name in ('install-web-proxy.sh', 'motrix-nginx.conf.tmpl'):
@@ -287,7 +287,8 @@ with open('/run/lock/minas-plugin-restore.lock', 'a') as lock:
                     previous.rename(current)
                 raise
             entry_file.replace(backup / entry_file.name)
-            write_json(list_path, listing)
+            registration['enable_on_deploy'](backup, int(gid))
+            registration['write_json'](list_path, listing)
             remove(previous)
             remove(previous_home)
             print('Plugin registered in', list_path)
@@ -326,6 +327,7 @@ Description=Restore Xiaomi NAS Motrix plugin entry
 Requires=docker.service
 After=network.target docker.service
 ConditionPathExists=$BACKUP_DIR/restore.sh
+ConditionPathIsDirectory=!$BACKUP_DIR/owner/inactive
 
 [Service]
 Type=oneshot

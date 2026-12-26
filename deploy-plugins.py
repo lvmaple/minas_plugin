@@ -478,7 +478,7 @@ def package_plugin(plugin, archive):
     included = set()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         if plugin.plugin_id in {"sysmon", "pcbackup", "dockerctl", "motrix"}:
-            for filename in ("boot_registration.py", "plugincenter-boot.sh"):
+            for filename in ("boot_registration.py", "plugincenter-boot.sh", "plugin-lifecycle.sh"):
                 name = f"deploy/{filename}"
                 output.write(ROOT / "nas-recovery" / filename, name)
                 included.add(name)

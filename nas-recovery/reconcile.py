@@ -26,6 +26,7 @@ PLUGINS = {
 DOCKER_DEPENDENTS = frozenset({'dockerctl', 'motrix'})
 POOL = Path('/nas/mnt/pa0')
 PLUGIN_HOME_ROOT = Path('/home')
+PLUGIN_BACKUPS = Path('/data/backup/plugins')
 CONFIG = Path('/data/backup/plugins/startup/config.json')
 STATE = Path('/run/minas-plugin-startup')
 LOG = CONFIG.with_name('recovery.log')
@@ -38,6 +39,7 @@ DOCKER = '/data/docker/docker'
 SOCKET = 'unix:///var/run/docker.sock'
 STARTUP_WINDOW = 600  # Neither a periodic restart policy nor an uninstall recovery.
 RESUME_WINDOW = 30  # A restarted daemon has this long to prove it reopened the pool.
+POOL_WAIT = 60  # Bound the cold-boot wait in docker.service's ExecCondition.
 DATABASES = {'metadata.db', 'metadata_v2.db', 'containerdmeta.db', 'snapshots.db', 'cache.db'}
 
 
@@ -178,6 +180,8 @@ class Nas:
         return read_json(Path(f'/data/plugin/u{uid}.list'))
 
     def installed_files(self, uid, plugin, entry):
+        if (PLUGIN_BACKUPS / plugin / 'owner/inactive').exists():
+            return False
         home = PLUGIN_HOME_ROOT / f'u{uid}' / 'plugin' / plugin
         info = home / 'INFO'
         resource = entry.get('resource')
@@ -258,7 +262,8 @@ class Nas:
                         continue
                     s = fd.stat()
                     if stat.S_ISREG(s.st_mode):
-                        found.add(True if s.st_dev == expected else False if s.st_dev == transient else None)
+                        # Before the pool mount, root.stat() also points to tmpfs.
+                        found.add(False if s.st_dev == transient else True if s.st_dev == expected else None)
                 except FileNotFoundError:  # An unrelated descriptor may close during enumeration.
                     continue
             return found.pop() if len(found) == 1 else None
@@ -302,6 +307,16 @@ class Nas:
 
     def service(self, action, name):
         return self.command(SYSTEMCTL, action, name, timeout=50) is not None
+
+    def load_pool_condition(self):
+        # RP05 loads the first Docker unit before the /etc overlay is visible.
+        if self.command(SYSTEMCTL, 'daemon-reload', timeout=12) is None:
+            return False
+        condition = self.command(SYSTEMCTL, 'show', 'docker.service', '-p', 'ExecCondition', '--value')
+        return f'/usr/bin/python3 -I -B {CONFIG.parent}/reconcile.py --wait-docker-pool' in (condition or '')
+
+    def queue_docker_restart(self):
+        return self.command(SYSTEMCTL, '--no-block', 'try-restart', 'docker.service') is not None
 
     def motrix_available(self):
         return self.command(DOCKER, '-H', SOCKET, 'inspect', '--type', 'container',
@@ -372,6 +387,55 @@ def pool_data_loaded(nas, root, mount, observed):
         observed.total != 0 or nas.on_disk_container_ids(root, mount) == frozenset())
 
 
+def early_docker(nas, uid, selected, claim, report, attempted):
+    """Handle the firmware's first Docker up event before its central container is created."""
+    if attempted(RESTART_ACTION) or not 0 <= nas.uptime() <= STARTUP_WINDOW:
+        return
+    root = nas.configured_root()
+    if root is None or nas.mounted_pool(root) is not None:
+        return
+    if not nas.docker_baseline(root):
+        report('docker', 'pre_mount_baseline_missing')
+        return
+    # An early empty daemon has no user workloads. Never queue a restart if
+    # its database is elsewhere or if even one stopped container is present.
+    observed = snapshot(nas, root, None)
+    if not observed or observed.on_pool is not False or observed.ids != frozenset():
+        report('docker', 'early_storage_not_verified_empty')
+        return
+    if not nas.load_pool_condition():
+        report('docker', 'pool_condition_unavailable')
+        return
+    entries = nas.registration(uid)
+    if not any(nas.installed_files(uid, p, entries[p]) and unit_enabled(nas.unit(PLUGINS[p]))
+               for p in eligible(entries, selected & DOCKER_DEPENDENTS)):
+        report('docker', 'early_dependents_not_ready')
+        return
+    if snapshot(nas, root, None) != observed or nas.docker_ids() != frozenset():
+        report('docker', 'early_state_changed')
+        return
+    if claim(RESTART_ACTION):
+        # Do not block the service's own post-start callback. The mounted
+        # handler subsequently verifies disk and API IDs against the baseline.
+        queued = nas.queue_docker_restart()
+        report('docker', 'empty_tmpfs_deferred' if queued else 'restart_failed')
+
+
+def wait_docker_pool(nas):
+    """Run before dockerd_prepare.sh. Never touch the socket or create the data root."""
+    started = time.monotonic()
+    while True:
+        root = nas.configured_root()
+        if root is not None and nas.mounted_pool(root):
+            print(f'Docker data root on writable Btrfs after {time.monotonic() - started:.1f}s')
+            return 0
+        if time.monotonic() - started >= POOL_WAIT:
+            # Exit 1 skips this start. A later pool event can request the first start.
+            print('Docker start deferred: data pool not ready', file=sys.stderr)
+            return 1
+        time.sleep(1)
+
+
 def reconcile_docker(nas, apply, claim, report, *, still_needed, attempted):
     root = nas.configured_root()
     mount = nas.mounted_pool(root) if root is not None else None
@@ -379,6 +443,13 @@ def reconcile_docker(nas, apply, claim, report, *, still_needed, attempted):
         report('docker', 'pool_or_data_root_not_ready')
         return None
     unit = nas.unit('docker.service')
+    # The mounted callback may race the original start now waiting for this pool.
+    # Join that start without consuming another start/restart attempt.
+    if apply and unit.get('ActiveState') == 'activating':
+        deadline = time.monotonic() + RESUME_WINDOW
+        while unit.get('ActiveState') == 'activating' and time.monotonic() < deadline:
+            time.sleep(1)
+            unit = nas.unit('docker.service')
     if not unit_enabled(unit):
         report('docker', 'service_not_enabled')
         return None
@@ -633,11 +704,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=CONFIG)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--wait-docker-pool', action='store_true',
+                      help='docker.service preflight, only check the configured storage mount')
     mode.add_argument('--apply', action='store_true', help='perform the safe actions, not a dry run')
     mode.add_argument('--record-docker-baseline', action='store_true',
                       help='record the matching container IDs of a healthy Docker on the pool')
-    parser.add_argument('--source', choices=('check', 'pool', 'periodic'), default='check')
+    parser.add_argument('--source', choices=('check', 'pool', 'periodic', 'docker'), default='check')
     args = parser.parse_args(argv)
+    if args.wait_docker_pool:
+        return wait_docker_pool(Nas())
 
     def action_path(action):
         return STATE / f'action-{action}'
@@ -693,8 +768,11 @@ def main(argv=None):
                                  datetime.now(timezone.utc).isoformat(timespec='seconds'),
                                  boot, nas.uptime(), args.source, plugin, event)
 
-                reconcile(nas, uid, plugins, True, lambda p: mark(action_path(p)), report,
-                          attempted=attempted)
+                if args.source == 'docker':
+                    early_docker(nas, uid, plugins, lambda p: mark(action_path(p)), report, attempted)
+                else:
+                    reconcile(nas, uid, plugins, True, lambda p: mark(action_path(p)), report,
+                              attempted=attempted)
             finally:
                 log.removeHandler(handler)
                 handler.close()

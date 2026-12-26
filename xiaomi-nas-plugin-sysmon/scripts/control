@@ -1,20 +1,23 @@
 #!/bin/sh
-# Leave confirmed platform boot callbacks to the existing recovery service.
-if [ "${1:-}" = enable ] && [ "$(id -u)" != 0 ]; then
-    boot_context="$(dirname "$0")/plugincenter-boot.sh"
-    if [ -r "$boot_context" ] && /bin/sh "$boot_context" "${PPID:-}"; then exit 0; fi
-fi
 PLUGIN_NAME="sysmon"
+if [ -z "${PLUG_SRC_DIR:-}" ]; then
+  home_dir="${PLUG_HOME_DIR:-$(CDPATH= cd "$(dirname "$0")/.." && pwd)}"
+  PLUG_SRC_DIR="$home_dir/src"
+  # The legacy pluginsrc layout keeps files/ directly beside scripts/.
+  [ -f "$PLUG_SRC_DIR/files/httpd.py" ] || PLUG_SRC_DIR="$home_dir"
+fi
 HTTPD="$PLUG_SRC_DIR/files/httpd.py"
 LOGDIR="/tmp/${PLUGIN_NAME}"
 PORT="${PLUG_PORT_ALLOC:-9301}"
 
 _write_unit() {
+  [ -f "$HTTPD" ] || { echo "sysmon: missing $HTTPD" >&2; return 1; }
   mkdir -p "$LOGDIR"
   cat > "/etc/systemd/system/${PLUGIN_NAME}.service" <<UNIT
 [Unit]
 Description=${PLUGIN_NAME} service (system monitor)
 After=network.target
+ConditionPathExists=!$inactive
 
 [Service]
 Type=simple
@@ -41,26 +44,22 @@ _start() {
   echo $! > "$LOGDIR/server.pid"
 }
 
-_stop() {
-  [ -f "/etc/systemd/system/${PLUGIN_NAME}.service" ] && \
-    systemctl stop "${PLUGIN_NAME}.service" 2>/dev/null
-  [ -f "$LOGDIR/server.pid" ] && { kill "$(cat "$LOGDIR/server.pid")" 2>/dev/null; rm -f "$LOGDIR/server.pid"; }
-}
+# Manual commands use the same disable marker and cleanup as firmware hooks.
+case "$1" in
+    upgrade) set -- postupgrade ;;
+    uninstall) set -- postuninstall ;;
+esac
+lifecycle="$(dirname "$0")/plugin-lifecycle.sh"
+[ -f "$lifecycle" ] || lifecycle="$(dirname "$0")/../../nas-recovery/plugin-lifecycle.sh"
+. "$lifecycle"
 
 case "$1" in
     preinstall)  mkdir -p "$LOGDIR"; exit 0 ;;
     postinstall)
-        _write_unit
+        _write_unit || exit 1
         [ "${PLUG_SKIP_SERVICE_START:-0}" = 1 ] && exit 0
         _start; exit $? ;;
-    enable|start)  _start; exit $? ;;
-    disable|stop)
-        [ "$PLUG_ACTION" = "uninstall" ] && {
-            systemctl disable "${PLUGIN_NAME}.service" 2>/dev/null
-            rm -f "/etc/systemd/system/${PLUGIN_NAME}.service"
-            systemctl daemon-reload 2>/dev/null
-        }
-        _stop; exit 0 ;;
+    start)  _start; exit $? ;;
     status)
         if systemctl is-active --quiet "${PLUGIN_NAME}.service" 2>/dev/null; then
             echo "running"; exit 0
@@ -69,14 +68,9 @@ case "$1" in
             echo "running"; exit 0
         fi
         echo "stopped"; exit 1 ;;
-    preuninstall)  _stop; exit 0 ;;
-    postuninstall)
-        rm -f "/etc/systemd/system/${PLUGIN_NAME}.service"
-        systemctl daemon-reload 2>/dev/null
-        rm -rf "$LOGDIR"; exit 0 ;;
     preupgrade)  exit 0 ;;
     postupgrade)
-        _write_unit
+        _write_unit || exit 1
         _start; exit $? ;;
     *) exit 0 ;;
 esac

@@ -139,6 +139,19 @@ def _matches(entry, actual):
     return isinstance(entry, dict) and all(entry.get(key) == actual[key] for key in ('resource', 'info', 'frontend'))
 
 
+def enable_on_deploy(backup, gid):
+    """Only this subdirectory is writable by the plugin group, never the restore scripts."""
+    owner = backup / 'owner'
+    owner.mkdir(mode=0o770, exist_ok=True)
+    directory(owner)
+    os.chown(owner, os.geteuid(), gid, follow_symlinks=False)
+    owner.chmod(0o770)
+    try:
+        (owner / 'inactive').rmdir()
+    except FileNotFoundError:
+        pass
+
+
 def install_standard(source, home, pending, registry, lock, plugin, user, gid):
     """Prepare the package and backup before switching the files used by a live plugin."""
     home.parent.mkdir(parents=True, exist_ok=True)
@@ -199,6 +212,7 @@ def install_standard(source, home, pending, registry, lock, plugin, user, gid):
                 _set_tmp(home / 'tmp', gid)
             else:
                 move(candidate, home)
+            enable_on_deploy(pending.parent, gid)
             # Publish the shared registry last so a failed write leaves its old contents intact.
             write_json(registry, data)
 
@@ -232,6 +246,8 @@ def publish_standard(home, pending, registry, lock, plugin):
 
 def restore_standard(home, backup, registry, plugin):
     """Restore files and registration while the caller holds the existing restore lock."""
+    if (backup / 'owner/inactive').exists():
+        return False
     data = read_json(registry)
     registered = data.get(plugin, {})
     if _disabled(registered):
@@ -324,7 +340,9 @@ def source_abstract(src):
 
 
 def install_scripts(home, plugin, source, uid, gid):
-    scripts = [(source / 'control', 0o755), (Path(__file__).with_name('plugincenter-boot.sh'), 0o644)]
+    scripts = [(source / 'control', 0o755),
+               (Path(__file__).with_name('plugincenter-boot.sh'), 0o644),
+               (Path(__file__).with_name('plugin-lifecycle.sh'), 0o644)]
     if plugin == 'dockerctl':
         scripts.append((source / 'skopeo-container', 0o755))
     contents = [(path.name, path.read_bytes(), mode) for path, mode in scripts]

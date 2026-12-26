@@ -63,6 +63,20 @@ API 端点（经 Nginx / plugin.cgi 转发）：
 
 `deploy/deploy2.sh` 的开机恢复先生成服务配置，再异步排入业务服务启动，避免启动顺序互相等待。恢复过程与其他插件共用锁，防止同时覆盖插件列表和 Nginx 配置；日常监控不获取该锁。
 
+## 升级、启停和卸载
+
+统一部署的插件请用上面的部署命令升级，同时更新开机恢复副本。日常启停可以在 NAS 的 `/home/u<uid>/plugin/sysmon` 目录执行 `sh src/files/server.sh status`，将 `status` 换成 `start`、`stop` 或 `restart` 即可执行对应操作。已安装的服务由 systemd 管理，独立运行时使用 PID 文件和 `PLUG_PORT`（默认 9301）。
+
+以管理员身份在插件目录执行 `sh scripts/control disable` 可跨重启停用，执行 `sh scripts/control enable` 可重新启用。临时停止不会修改启用状态。
+
+手工卸载时，先在 NAS 上执行以下命令。将 `<uid>` 替换为数字 UID。钩子会停止服务、移除服务及恢复单元并保留停用标记。如果命令失败，请先处理错误，保留插件目录。
+
+```bash
+cd "/home/u<uid>/plugin/sysmon" && sh scripts/control uninstall
+```
+
+成功后再移除该插件目录、对应的 www 软链接、图标和用户 `.list` 中的 `sysmon` 条目。保留 `/data/backup/plugins/sysmon/owner/inactive`，重新部署会清除该标记。
+
 ## 旧版手工部署参考
 
 下方步骤只用于维护已有的 `pluginsrc` 旧布局，不适用于[挂盘后启动协调](../nas-recovery/README.md)。使用统一入口时请跳过本节。
@@ -84,6 +98,8 @@ UID_NUM=<NAS_UID>   # ← 改成你的 UID
 
 mkdir -p /nas/pool0/u${UID_NUM}/plugin/pluginsrc/${PLUGIN}
 cp -a INFO files scripts ui /nas/pool0/u${UID_NUM}/plugin/pluginsrc/${PLUGIN}/
+cp ../nas-recovery/plugin-lifecycle.sh ../nas-recovery/plugincenter-boot.sh \
+  /nas/pool0/u${UID_NUM}/plugin/pluginsrc/${PLUGIN}/scripts/
 
 chmod +x \
   /nas/pool0/u${UID_NUM}/plugin/pluginsrc/${PLUGIN}/scripts/control \
@@ -192,17 +208,15 @@ curl -k https://NAS:443/plugin/${UID_NUM}/sysmon/api/info
 | systemd 日志目录先 mkdir | deploy.sh `mkdir -p /tmp/sysmon` |
 | 端口避开 9000/9100/9200 | 使用 **9301** |
 
-## 升级 / 卸载
+### 旧版手工升级和卸载
+
+在旧版 `pluginsrc/sysmon` 目录操作。覆盖程序和上面的两个共享脚本后，运行 `sh scripts/control upgrade` 更新服务配置并重启。手工命令 `upgrade` 和 `uninstall` 分别复用固件的 `postupgrade` 和 `postuninstall` 钩子。
 
 ```bash
-# 升级：覆盖 pluginsrc 后
-sh scripts/control upgrade
-
-# 停止
-sh scripts/control stop
-
-# 卸载清理
-sh scripts/control uninstall
+# 仅在卸载旧版时执行
+cd "/nas/pool0/u${UID_NUM}/plugin/pluginsrc/sysmon" || exit 1
+sh scripts/control uninstall || exit 1
+cd .. || exit 1
 rm -rf /nas/pool0/u${UID_NUM}/plugin/pluginsrc/sysmon
 rm -f /data/plugin/www/u${UID_NUM}/sysmon
 rm -f /data/plugin/www/icon/sysmon.icon

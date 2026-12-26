@@ -35,6 +35,7 @@ cat > "$UNIT" <<EOF
 [Unit]
 Description=Motrix Web UI bridge for Xiaomi NAS plugin
 After=network.target docker.service motrix-restore.service
+ConditionPathExists=!$BACKUP/owner/inactive
 
 [Service]
 Type=simple

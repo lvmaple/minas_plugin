@@ -146,6 +146,18 @@ def _lifecycle(jid):
         return _LIFECYCLE_LOCKS.setdefault(jid, _JobLifecycle())
 
 
+def _destination_conflict(jobs, destination, jid=None):
+    """已保存的目标是解析后的绝对路径。比较时也兼容旧路径的分隔符和末尾斜杠。"""
+    target = os.path.normcase(os.path.normpath(destination))
+    for other_id, other in jobs.items():
+        if other_id == jid:
+            continue
+        path = other.get("destination")
+        if path and os.path.normcase(os.path.normpath(path)) == target:
+            return "目标目录与任务「%s」重复，请为每个任务选择独立的备份目录" % other["name"]
+    return None
+
+
 def _job_operation(exclusive=False, check=True):
     def decorate(fn):
         @wraps(fn)
@@ -156,11 +168,16 @@ def _job_operation(exclusive=False, check=True):
             expected_generation = kwargs.pop("expected_generation", _GENERATION_UNSET)
             with _lifecycle(jid).permit(exclusive):
                 if check and isinstance(job, dict):
-                    current = load_jobs().get(jid)
+                    jobs = load_jobs()
+                    current = jobs.get(jid)
                     if current is None:
                         return 404, "任务不存在"
                     if any(current.get(k) != job.get(k) for k in ("destination", "exclude", "pc_path")):
                         return 409, "任务配置已变化，请刷新任务"
+                    # 升级前可能已有重复目标，旧断点和已发出的文件请求同样需要拦截。
+                    conflict = _destination_conflict(jobs, current["destination"], jid)
+                    if conflict:
+                        return 409, conflict
                 if expected_generation is not _GENERATION_UNSET:
                     if (not isinstance(expected_generation, str)
                             or not re.fullmatch(r"[0-9a-f]{32}", expected_generation)
@@ -377,6 +394,8 @@ def _apply_line(m, ln):
             ent["native_token"] = ln["native_token"]
         if ln.get("adopted"):
             ent["adopted"] = True
+            if "disk_mtime_ms" in ln:
+                ent["disk_mtime_ms"] = ln["disk_mtime_ms"]
         files[p] = ent
         if p in excl:
             excl.remove(p)
@@ -442,7 +461,8 @@ def load_manifest(job):
         if (m is None or (not m.get("files") and not m.get("folder")
                           and not m.get("excluded"))) and mirror_path:
             m2 = _load_json(mirror_path, None)
-            if m2 and m2.get("files"):
+            # 任务列表也会加载清单。共享目录中的镜像无法归属，不能缓存到另一任务。
+            if m2 and m2.get("files") and not _destination_conflict(load_jobs(), job["destination"], job["id"]):
                 m = m2
         if m is None:
             m = {"version": 1, "folder": "", "files": {}}
@@ -466,6 +486,8 @@ def manifest_upsert(job, entries):
                   "s": ent.get("s", 0), "m": ent.get("m", 0), "t": ent.get("t", 0)}
             if ent.get("adopted"):
                 ln["adopted"] = True
+                if "disk_mtime_ms" in ent:
+                    ln["disk_mtime_ms"] = ent["disk_mtime_ms"]
             if ent.get("native_token"):
                 ln["native_token"] = ent["native_token"]
             lines.append(ln)
@@ -1204,7 +1226,9 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
             # 会差 1（截断 vs 四舍五入 vs 浮点噪声），严格相等会把约 1/4
             # 文件误判为变更（踩过：12711 个假变更 + 单文件永久误判）
             unchanged = bool(me) and me.get("s") == s and abs(me.get("m", 0) - m) <= 1
-            disk_matches = bool(disk is not None and disk[0] == s and abs(disk[1] - m) <= 1)
+            # 认领存量文件时两端时间可能不同，后续各自与认领时的值严格比对。
+            disk_mtime = me.get("disk_mtime_ms", m) if me else m
+            disk_matches = bool(disk is not None and disk[0] == s and abs(disk[1] - disk_mtime) <= 1)
             if unchanged and disk_matches:
                 skipped += 1
             elif (not me) and disk is not None:
@@ -1213,7 +1237,7 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
                 ds, dm = disk
                 if ds == s and abs(dm - m) <= ADOPT_TOLERANCE_MS:
                     adopted += 1
-                    ent = {"s": s, "m": m, "t": int(time.time()), "adopted": True}
+                    ent = {"s": s, "m": m, "t": int(time.time()), "adopted": True, "disk_mtime_ms": dm}
                     mfiles[rel] = ent
                     adopted_entries.append((rel, ent))
                 else:
@@ -1996,14 +2020,16 @@ def create_job(body):
     pc_path = _clean_pc_path(body.get("pc_path"))
     if pc_path is None:
         return 400, "pc_path 非法"
-    purge_allowed = not os.path.lexists(dest)
-    try:
-        _mkdir_chowned(dest)
-    except OSError as e:
-        return 400, "创建目录失败: %s" % e
     jid = uuid.uuid4().hex[:8]
     with _JOBS_LOCK:
         jobs = load_jobs()
+        conflict = _destination_conflict(jobs, dest)
+        if conflict:
+            return 409, conflict
+        try:
+            purge_allowed = _mkdir_chowned(dest)
+        except OSError as e:
+            return 400, "创建目录失败: %s" % e
         jobs[jid] = {
             "id": jid, "name": name, "destination": dest, "dest_sub": dest_sub,
             "purge_allowed": purge_allowed,
@@ -2044,6 +2070,9 @@ def update_job(jid, body):
             dest, dest_sub, err = _resolve_dest(body)
             if err:
                 return 400, err
+            conflict = _destination_conflict(jobs, dest, jid)
+            if conflict:
+                return 409, conflict
             if dest != job["destination"]:
                 job["purge_allowed"] = not os.path.lexists(dest)
             try:
@@ -2269,7 +2298,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = self._job(parts[2]) or None
                 if job:
                     code, data = (resume_check(job, q.get("request_id")) if q.get("async") == "1"
-                                  else resume_status(job))
+                                  else _checked_resume(job))
                     (self._ok if code == 200 else lambda d: self._err(code, d))(data)
 
             elif len(parts) == 4 and parts[1] == "jobs" and parts[3] == "finish-status":

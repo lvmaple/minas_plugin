@@ -436,7 +436,8 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(backend.commit_file(self.job, "same.txt", 5, self.mtime)[0], 400)
 
     def test_different_jobs_finish_without_losing_shared_history(self):
-        jobs = {str(n): dict(self.job, id=str(n), name="job-%d" % n) for n in range(6)}
+        jobs = {str(n): dict(self.job, id=str(n), name="job-%d" % n,
+                             destination=str(self.root / "pool" / str(n))) for n in range(6)}
         backend.save_jobs(jobs)
         barrier = threading.Barrier(6)
         original = backend.load_history

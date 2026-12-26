@@ -306,6 +306,7 @@
       state.jobs = list || [];
       renderJobs();
       $("connText").textContent = "已连接";
+      return state.jobs;
     }).catch(function (e) {
       $("connText").textContent = "连接失败";
       $("connTag").querySelector(".dot").className = "dot bad";
@@ -387,11 +388,23 @@
 
   /* ── 任务编辑弹窗 ──────────────────────── */
 
+  function suggestedDestination() {
+    var root = state.config && state.config.data_root;
+    var sub = "pcbackup";
+    var number = 2;
+    while (state.jobs.some(function (job) {
+      return job.dest_sub === sub || (root && job.destination === root + "/" + sub);
+    })) {
+      sub = "pcbackup-" + number++;
+    }
+    return sub + "/";
+  }
+
   function openJobModal(job) {
     state.editJobId = job ? job.id : null;
     $("jobModalTitle").textContent = job ? "编辑任务" : "新建任务";
     $("fJobName").value = job ? job.name : "";
-    $("fJobSub").value = (job && job.dest_sub) || "pcbackup/";
+    $("fJobSub").value = job ? (job.dest_sub || "pcbackup/") : suggestedDestination();
     $("fJobExclude").value = ((job && job.exclude) || DEFAULT_EXCLUDES).join("\n");
     updateDestPreview();
     $("jobModal").hidden = false;
@@ -1299,33 +1312,61 @@
       loadJobs();
     }).catch(function (e) {
       if (state.resumeInfo) state.resumeInfo.needsRefresh = true;
+      var message = e && e.message || String(e);
       setProgress("异常中断", "", true);
-      log("[异常] " + (e && e.message || e), "lg-err");
+      log("[异常] " + message, "lg-err");
       clearTimeout(paintTimer);
       $("btnCancel").disabled = true;
       state.running = false;
-      toast("备份异常中断：" + (e && e.message || e), true);
+      state.plan = null;
+      $("btnRun").disabled = false;
+      $("btnRun").textContent = "重新核对进度";
+      $("btnRun").onclick = reopenBackup;
+      renderDone(okCount, delCount, failed, plan, false, Date.now() - t0, message);
+      loadJobs();
+      toast("备份异常中断：" + message, true);
     });
   }
 
-  function renderDone(okCount, delCount, failed, plan, cancelled, elapsed) {
+  function reopenBackup() {
+    // 中断后可能有文件或收尾请求已在 NAS 上完成，不能直接重放旧计划。
+    var pick = { job: state.job, token: state.pickToken };
+    loadJobs().then(function (jobs) {
+      if (!currentPick(pick) || $("view-backup").hidden) return;
+      if (!jobs) { toast("无法读取任务，请检查连接后重试", true); return; }
+      var fresh = jobs.find(function (job) { return job.id === pick.job.id; });
+      if (!fresh) { toast("任务已不存在", true); show("view-jobs"); return; }
+      // 收尾成功后 NAS 会移除续传记录。仅用本次收尾请求的回执确认成功。
+      var pending = state.finishPending, last = fresh.last_stats;
+      var completed = !fresh.resume_available && pending && pending.jobId === fresh.id &&
+        pending.runId && pending.runId === state.resumeRunId &&
+        last && last.status === "ok" && last.job_id === fresh.id &&
+        last.run_id === pending.runId && last.request_id === pending.stats.request_id;
+      openBackup(fresh);
+      if (completed) {
+        state.finishPending = null;
+        $("stepPick").hidden = true;
+        renderDone(last.uploaded, last.deleted, [], last, false, last.elapsed_ms);
+      }
+    });
+  }
+
+  function renderDone(okCount, delCount, failed, plan, cancelled, elapsed, error) {
     $("stepDone").hidden = false;
     $("stepDone").scrollIntoView({ behavior: "smooth", block: "nearest" });
-    $("doneTag").textContent = cancelled ? "已取消" : (failed.length ? "部分失败" : "成功");
-    $("doneTag").className = "pill " + (cancelled ? "warn" : failed.length ? "danger" : "ok");
+    $("btnDoneAgain").textContent = error ? "重新核对进度" : "再备份一次";
+    $("doneTag").textContent = error ? "异常中断" : cancelled ? "已取消" : (failed.length ? "部分失败" : "成功");
+    $("doneTag").className = "pill " + (cancelled ? "warn" : error || failed.length ? "danger" : "ok");
     $("donePills").innerHTML =
       '<span class="pill ok">上传 ' + okCount + " 个</span>" +
       (plan.adopted ? '<span class="pill ok">认领 ' + plan.adopted + " 个</span>" : "") +
       '<span class="pill">跳过 ' + plan.skipped + " 个</span>" +
       '<span class="pill danger">标记删除 ' + delCount + " 个</span>" +
       '<span class="pill warn">耗时 ' + Math.round(elapsed / 1000) + " 秒</span>";
-    if (failed.length) {
-      $("doneFailed").hidden = false;
-      $("doneFailed").textContent = "失败 " + failed.length + " 个：" + failed.slice(0, 10).join("；") +
-        (failed.length > 10 ? " 等" : "");
-    } else {
-      $("doneFailed").hidden = true;
-    }
+    var detail = failed.length ? "失败 " + failed.length + " 个：" + failed.slice(0, 10).join("；") +
+      (failed.length > 10 ? " 等" : "") : "";
+    $("doneFailed").hidden = !error && !detail;
+    $("doneFailed").textContent = [error, detail].filter(Boolean).join("。");
   }
 
   /* ── 历史与文件浏览 ────────────────────── */
@@ -2053,12 +2094,7 @@
       log("正在取消传输，已完成的文件会保留…", "lg-err");
     });
     $("btnDoneBack").addEventListener("click", function () { show("view-jobs"); loadJobs(); });
-    $("btnDoneAgain").addEventListener("click", function () {
-      var jid = state.job.id;
-      loadJobs().then(function () {
-        openBackup(state.jobs.find(function (j) { return j.id === jid; }) || state.job);
-      });
-    });
+    $("btnDoneAgain").addEventListener("click", reopenBackup);
     $("btnNativeConfirm").addEventListener("click", function () {
       nativePick($("npPickPath").value.trim());
     });
