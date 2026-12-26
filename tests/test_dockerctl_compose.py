@@ -29,6 +29,10 @@ class ComposeUpdateTests(unittest.TestCase):
         self.standalone_only = False
         self.standalone_missing = False
         self.fail_down = False
+        self.containers = {}
+        self.cleanup = []
+        self.fail_cleanup = False
+        self.partial = {}
         docker = patch.object(backend.subprocess, "run", side_effect=self.compose_command)
         docker.start()
         self.addCleanup(docker.stop)
@@ -39,6 +43,21 @@ class ComposeUpdateTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def compose_command(self, args, **kwargs):
+        if args[1] == "ps":
+            self.assertIn("-a", args)
+            self.assertIn("--no-trunc", args)
+            self.assertIn("label=com.docker.compose.project=demo", args)
+            self.assertIn("label=com.docker.compose.project.config_files=" + str(self.config), args)
+            rows = "".join(f"{cid} {service}\n" for cid, service in self.containers.items())
+            return subprocess.CompletedProcess(args, 0, rows, "")
+        if args[1] in ("stop", "rm"):
+            self.cleanup.append(args[1:])
+            if self.fail_cleanup:
+                return subprocess.CompletedProcess(args, 1, "", "cleanup denied")
+            if args[1] == "rm":
+                for cid in args[2:]:
+                    del self.containers[cid]
+            return subprocess.CompletedProcess(args, 0, "", "")
         plugin = args[0] != "docker-compose"
         if args[1:] == ["compose", "version"]:
             return subprocess.CompletedProcess(args, int(self.standalone_only), "v2", "")
@@ -60,6 +79,9 @@ class ComposeUpdateTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 1, "", "down failed")
         if config == "services: [":
             return subprocess.CompletedProcess(args, 1, "", "invalid YAML")
+        if self.partial and "up" in args:
+            self.containers.update(self.partial)
+            return subprocess.CompletedProcess(args, 1, "", "port already allocated")
         return subprocess.CompletedProcess(args, 0, "ok", "")
 
     def post(self, route, **body):
@@ -140,3 +162,57 @@ class ComposeUpdateTests(unittest.TestCase):
             self.assertEqual(self.commands[-1], ("docker-compose", self.config, config))
             self.assertEqual(self.config.read_text(encoding="utf-8"), config)
             self.assertEqual(list(self.config.parent.iterdir()), [self.config])
+
+    def test_first_partial_deploy_cleans_only_new_containers(self):
+        self.partial = {"a"*64: "app", "b"*64: "late"}
+        result = self.post("deploy/compose", name="demo", yaml="services: {app: {}, late: {}}")
+        self.assertFalse(result["ok"])
+        self.assertIn("port already allocated", result["error"])
+        self.assertEqual(self.cleanup, [[action, *self.partial] for action in ("stop", "rm")])
+        self.assertEqual(self.containers, {})
+        self.assertFalse(self.config.exists())
+        self.assertEqual(self.projects(), [])
+
+    def test_partial_update_keeps_existing_services_and_previous_config(self):
+        self.standalone_only = True
+        original = "services: {app: {}, db: {}}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=original)["ok"])
+        self.containers = {"a"*64: "app", "b"*64: "db"}
+        # A replacement of an existing service must not be removed as a new service.
+        self.partial = {"c"*64: "app", "d"*64: "extra"}
+        result = self.post("deploy/compose", name="demo", yaml="services: {app: {}, db: {}, extra: {}}")
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.cleanup, [["stop", "d"*64], ["rm", "d"*64]])
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertTrue(self.post("compose/demo/down")["ok"])
+        self.assertEqual(self.calls[-1][-1], "down")
+        self.assertNotIn("--remove-orphans", self.calls[-1])
+
+    def test_failed_cleanup_stays_visible_and_can_retry_stop(self):
+        self.partial = {"a"*64: "app"}
+        self.fail_cleanup = True
+        result = self.post("deploy/compose", name="demo", yaml="services: {app: {}}")
+        self.assertFalse(result["ok"])
+        self.assertIn("cleanup denied", result["error"])
+        self.assertTrue(self.projects()[0]["deployment_failed"])
+        self.assertFalse(self.post("compose/demo/down")["ok"])
+        self.assertTrue(self.config.is_file())
+        self.fail_cleanup = False
+        self.assertTrue(self.post("compose/demo/down")["ok"])
+        self.assertEqual(self.containers, {})
+        self.assertFalse(self.projects()[0].get("deployment_failed"))
+
+    def test_partial_update_with_failed_cleanup_keeps_previous_yaml_until_retry(self):
+        original = "services: {app: {}}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=original)["ok"])
+        self.containers = {"a"*64: "app"}
+        self.partial = {"b"*64: "extra"}
+        self.fail_cleanup = True
+        self.assertFalse(self.post("deploy/compose", name="demo", yaml="services: {app: {}, extra: {}}")["ok"])
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertTrue(self.projects()[0]["deployment_failed"])
+        self.fail_cleanup = False
+        self.partial = {}
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=original)["ok"])
+        self.assertEqual(self.containers, {"a"*64: "app"})
+        self.assertFalse(self.projects()[0].get("deployment_failed"))

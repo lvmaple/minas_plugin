@@ -203,6 +203,50 @@ exit 0''')
                        *args, *command]
         return subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
 
+    def test_pcbackup_manual_enable_from_disabled_install_without_environment(self):
+        self.assertEqual(self.restore('pcbackup').returncode, 0)
+        self.assertEqual(self.lifecycle('pcbackup', 'disable').returncode, 0)
+        marker = self.backup() / 'owner/inactive'
+        self.assertTrue(marker.is_dir())
+        self.log.write_text('')
+        env = {k: v for k, v in self.env.items() if not k.startswith('PLUG_')}
+        result = subprocess.run(['scripts/control', 'enable'], cwd=self.home(), env=env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists())
+        calls = self.log.read_text().splitlines()
+        self.assertIn('enable pcbackup.service', calls)
+        self.assertIn('enable pcbackup-restore.service', calls)
+        self.assertIn('restart pcbackup.service', calls)
+
+    def test_pcbackup_control_resolves_installed_paths_and_respects_explicit_source(self):
+        home = self.home()
+        unit = self.root / 'etc/systemd/system/pcbackup.service'
+        env = {k: v for k, v in self.env.items() if not k.startswith('PLUG_')}
+        custom = self.root / 'alternative'
+        shutil.copytree(home / 'src', custom)
+        for settings in ({}, {'PLUG_USER': 'u1234'}, {'PLUG_HOME_DIR': str(home)},
+                         {'PLUG_SRC_DIR': str(custom)}):
+            with self.subTest(settings=settings):
+                unit.unlink(missing_ok=True)
+                result = subprocess.run(['sh', str(home / 'scripts/control'), 'postinstall'],
+                                        cwd=self.root, env=dict(env, **settings),
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                src = settings.get('PLUG_SRC_DIR', home / 'src')
+                self.assertIn(f'ExecStart=/usr/bin/python3 {src}/files/httpd.py', unit.read_text())
+                self.assertIn('Environment=PLUG_USER=u1234', unit.read_text())
+
+    def test_pcbackup_manual_control_rejects_an_uninstalled_copy(self):
+        other = self.root / 'packages/pcbackup'
+        env = {k: v for k, v in self.env.items() if not k.startswith('PLUG_')}
+        self.log.write_text('')
+        result = subprocess.run(['sh', 'scripts/control', 'enable'], cwd=other, env=env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('PLUG_HOME_DIR', result.stderr)
+        self.assertEqual(self.log.read_text(), '')
+
     def test_sysmon_manual_upgrade_uses_installed_or_legacy_layout_without_environment(self):
         home = self.home('sysmon')
         unit = self.root / 'etc/systemd/system/sysmon.service'

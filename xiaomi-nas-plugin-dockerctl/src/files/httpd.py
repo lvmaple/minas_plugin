@@ -63,6 +63,54 @@ def _run_compose(cli, name, yml_path, args, timeout):
     return _run_cli([*cli, "-p", name, "-f", yml_path, *args], timeout)
 
 
+def _compose_containers(name, yml_path):
+    # Include stopped/created containers. A project name alone can also match
+    # another Compose installation, so require our canonical config file too.
+    code, out, err = run_docker([
+        "ps", "-a", "--no-trunc", "--filter", "label=com.docker.compose.project=" + name,
+        "--filter", "label=com.docker.compose.project.config_files=" + os.path.abspath(yml_path),
+        "--format", '{{.ID}} {{.Label "com.docker.compose.service"}}',
+    ])
+    if code:
+        raise OSError(err or "无法查询 Compose 容器")
+    containers = {}
+    for line in out.splitlines():
+        cid, _, service = line.partition(" ")
+        if not re.fullmatch(r"[a-f0-9]{64}", cid) or not service:
+            raise OSError("无法确认 Compose 容器所属服务")
+        containers[cid] = service
+    return containers
+
+
+def _cleanup_failed_compose(name, yml_path, before=None):
+    """Undo only new services from a failed up. Keep replacements of old services."""
+    pending = yml_path + ".cleanup"
+    if before is None:
+        if not os.path.isfile(pending):
+            return
+        with open(pending, encoding="utf-8") as stream:
+            saved = json.load(stream)
+    else:
+        saved = {"services": sorted(set(before.values()))}
+    try:
+        current = _compose_containers(name, yml_path)
+        # Once we know the IDs, never expand the cleanup set on a retry.
+        if "ids" not in saved:
+            saved = {"ids": [cid for cid, service in current.items() if service not in saved["services"]]}
+        ids = [cid for cid in saved["ids"] if cid in current]
+        if ids:
+            for action in ("stop", "rm"):
+                code, _, err = run_docker([action, *ids], timeout=60)
+                if code:
+                    raise OSError(err or "容器清理失败")
+    except OSError:
+        with open(pending, "w", encoding="utf-8") as stream:
+            json.dump(saved, stream)
+        raise
+    if os.path.isfile(pending):
+        os.remove(pending)
+
+
 def run_docker_input(args, data, timeout=30):
     """Like run_docker but feeds `data` to stdin (used for `docker login --password-stdin`)."""
     cmd = [DOCKER_BIN] + args
@@ -864,6 +912,10 @@ class Handler(BaseHTTPRequestHandler):
             with _compose_lock(proj):
                 if not os.path.isfile(yml_path):
                     self._json({"error": "project not found"}, 404); return
+                try:
+                    _cleanup_failed_compose(proj, yml_path)
+                except (OSError, ValueError) as exc:
+                    self._json({"ok": False, "error": f"清理未完成，请检查容器：{exc}"}); return
                 args = ["down"]
                 if action == "remove":
                     args.append("--remove-orphans")
@@ -964,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
             with _compose_lock(name):
                 os.makedirs(proj_dir, exist_ok=True)
                 code, out, err = self._apply_compose(name, yml_path, yaml_text)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             code, out, err = 1, "", str(exc)
 
         log_op("部署 Compose", name, code == 0, err if code else "")
@@ -978,6 +1030,8 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _apply_compose(name, yml_path, yaml_text):
+        _cleanup_failed_compose(name, yml_path)
+        before = _compose_containers(name, yml_path)
         # Compose records the file path in container labels. Keep using the
         # project's canonical path and keep staging files outside its build context.
         with tempfile.TemporaryDirectory(dir=COMPOSE_DIR) as staging:
@@ -990,14 +1044,21 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.copy2(yml_path, previous)
             os.replace(candidate, yml_path)
             code = 1
+            keep_failed = False
             try:
                 code, out, err = _run_compose(_compose_cli(), name, yml_path, ["up", "-d"], timeout=120)
+                if code:
+                    try:
+                        _cleanup_failed_compose(name, yml_path, before)
+                    except OSError as exc:
+                        keep_failed = True
+                        err = f"部署失败，清理未完成，请检查容器：{exc}\n{err}"
                 return code, out, err
             finally:
                 if code != 0:
                     if updating:
                         os.replace(previous, yml_path)
-                    else:
+                    elif not keep_failed:
                         os.remove(yml_path)
 
     def _list_compose(self):
@@ -1013,6 +1074,8 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.isfile(yml):
                 code, out, err = _run_compose(cli, d, yml, args, timeout=10)
                 project = {"name": d, "path": yml, "services": []}
+                if os.path.isfile(yml + ".cleanup"):
+                    project["deployment_failed"] = True
                 if code:
                     project["error"] = err or "Compose 项目查询失败"
                 elif standalone:

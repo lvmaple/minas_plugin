@@ -1179,6 +1179,53 @@ test('retry stays available offline and rejoins a pending finish when online', a
   assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 0);
 });
 
+async function lostFinishReceipt(overrides = {}) {
+  let last;
+  const h = harness({ fetch: (url, opt, response) => {
+    if (url.endsWith('/finish')) {
+      last = { ...JSON.parse(opt.body), job_id: job.id, status: 'ok', ...overrides };
+      return Promise.resolve(response({ code: 0, data: { phase: 'running' } }));
+    }
+    if (url.includes('/finish-status?')) return Promise.reject(new Error('offline'));
+    if (url.endsWith('/jobs')) return Promise.resolve(response({ code: 0,
+      data: [{ ...job, resume_available: false, last_stats: last }] }));
+  } });
+  h.bind();
+  completedPlan(h);
+  h.runUploadActive(); await flush();
+  for (let i = 0; i < 3; i++) { h.clock.tick(1000); await flush(); }
+  assert.equal(h.nodes.get('doneTag').textContent, '异常中断');
+  return h;
+}
+
+test('recheck shows the matching success receipt after finish completed offline', async () => {
+  const h = await lostFinishReceipt();
+  const sent = h.requests.length;
+  h.nodes.get('btnDoneAgain').events.click(); await flush();
+  assert.equal(h.nodes.get('stepDone').hidden, false);
+  assert.equal(h.nodes.get('doneTag').textContent, '成功');
+  assert.match(h.nodes.get('donePills').innerHTML, /上传 50000 个/);
+  assert.equal(h.nodes.get('doneFailed').hidden, true);
+  assert.equal(h.nodes.get('stepPick').hidden, true);
+  assert.equal(h.state.finishPending, null);
+  assert.equal(h.state.resumeRunId, null);
+  assert.equal(h.requests.length, sent + 1);
+  assert.ok(h.requests[sent].url.endsWith('/jobs'));
+  assert.equal(h.native.length + h.xhrs.length, 0);
+  h.nodes.get('btnDoneAgain').events.click(); await flush();
+  assert.equal(h.nodes.get('stepDone').hidden, true);
+  assert.equal(h.nodes.get('stepPick').hidden, false);
+});
+
+test('recheck cannot report success for a different job, run, request or an incomplete result', async () => {
+  for (const mismatch of [{ job_id: 'other' }, { run_id: 'old' }, { request_id: 'old' }, { status: 'partial' }]) {
+    const h = await lostFinishReceipt(mismatch);
+    h.nodes.get('btnRun').onclick(); await flush();
+    assert.equal(h.nodes.get('stepDone').hidden, true);
+    assert.equal(h.nodes.get('stepPick').hidden, false);
+  }
+});
+
 test('50000-file finish survives intermittent network failures between healthy replies', async () => {
   let calls = 0;
   const h = harness({ fetch: (url, opt, response) => {

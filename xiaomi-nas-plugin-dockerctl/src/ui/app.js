@@ -39,7 +39,7 @@ document.querySelectorAll(".tab").forEach(function(btn){
     if(v==="volumes")loadVolumes();
     if(v==="networks")loadNetworks();
     if(v==="logs")loadLogs();
-    if(v==="deploy"){loadDeployImages();loadDeployNetworks();}
+    if(v==="deploy"){loadDeployImages();loadDeployNetworks();loadComposeList();}
   });
 });
 
@@ -74,14 +74,20 @@ $("modal-x").addEventListener("click",closeModal);
 $("modal-close").addEventListener("click",closeModal);
 
 // ==================== OVERVIEW ====================
-var refreshId=0;
+// Different filters write to the same list. Only its newest query may update it.
+var latestQueries={};
+function beginQuery(target){
+  var token={};
+  latestQueries[target]=token;
+  return function(){return latestQueries[target]===token;};
+}
 var dockerConnected=null;
 function loadDockerInfo(){
-  var requestId=refreshId;
+  var isCurrent=beginQuery("docker-ver");
   dockerConnected=null;
   $("docker-ver").textContent="连接中…";
   fetchJSON(apiUrl("info")).then(function(data){
-    if(requestId!==refreshId)return;
+    if(!isCurrent())return;
     var version=(data.docker&&data.docker.Server&&data.docker.Server.Version)||
       (data.info&&data.info.ServerVersion);
     dockerConnected=data.docker_connected===true||!!version;
@@ -91,22 +97,22 @@ function loadDockerInfo(){
       $("docker-ver").textContent="Docker 未连接";
     }
   },function(){
-    if(requestId!==refreshId)return;
+    if(!isCurrent())return;
     dockerConnected=false;
     $("docker-ver").textContent="后端未连接";
   });
 }
-function loadDockerData(endpoint,render){
-  var requestId=refreshId;
+function loadDockerData(endpoint,render,target){
+  var isCurrent=beginQuery(target||endpoint);
   fetchJSON(apiUrl(endpoint)).then(function(data){
-    if(requestId!==refreshId)return;
+    if(!isCurrent())return;
     // Recheck the daemon when a later tab query disagrees with the last status.
     var succeeded=!data.error;
     if(dockerConnected!==null&&dockerConnected!==succeeded)loadDockerInfo();
     if(succeeded)render(data);
     else render(null,"Docker 查询失败");
   },function(){
-    if(requestId!==refreshId)return;
+    if(!isCurrent())return;
     if(dockerConnected===true)loadDockerInfo();
     render(null,"无法连接后端");
   });
@@ -115,7 +121,7 @@ function loadDockerList(endpoint,id,render){
   loadDockerData(endpoint,function(data,error){
     if(error)$(id).innerHTML='<div class="empty">'+esc(error)+'</div>';
     render(data?data.items||[]:null);
-  });
+  },id);
 }
 function loadOverview(){
   loadDockerData("overview",function(d,error){
@@ -816,9 +822,9 @@ $("btn-deploy-compose").addEventListener("click",function(){
     body:JSON.stringify({name:name,yaml:yaml})
   }).then(function(d){
     $("btn-deploy-compose").disabled=false;
+    loadComposeList();
     if(d.ok){
       toast("Compose 部署成功！项目: "+(d.project||""));
-      loadComposeList();
       document.querySelector('.tab[data-view="containers"]').click();
     }else{
       toast("部署失败: "+(d.error||"").slice(0,100));
@@ -826,6 +832,7 @@ $("btn-deploy-compose").addEventListener("click",function(){
   }).catch(function(){
     $("btn-deploy-compose").disabled=false;
     toast("请求失败");
+    loadComposeList();
   });
 });
 
@@ -833,14 +840,17 @@ $("btn-deploy-compose").addEventListener("click",function(){
 function loadComposeList(){
   var box = $("compose-list");
   if(!box) return;
+  var isCurrent=beginQuery("compose-list");
   fetchJSON(apiUrl("compose")).then(function(d){
+    if(!isCurrent())return;
     var items = d.items || [];
     if(!items.length){ box.innerHTML = '<div class="empty">暂无 Compose 项目</div>'; return; }
     box.innerHTML = items.map(function(x){
-      var status = x.error ? "查询失败，"+esc(x.error) : (x.services || []).length+" 个服务";
+      var status = x.error ? "查询失败，"+esc(x.error) : "查到 "+(x.services || []).length+" 个容器";
+      var warning = x.deployment_failed ? '<strong class="chip">部署未完成，请检查容器</strong>' : "";
       return '<div class="c-card" data-proj="'+esc(x.name)+'">'+
         '<div class="row1"><span class="cname">'+esc(x.name)+"</span></div>"+
-        '<div class="meta"><span class="chip">'+status+"</span></div>"+
+        '<div class="meta">'+warning+'<span class="chip">'+status+"</span></div>"+
         '<div class="actions">'+
         '<button class="btn btn-sm btn-warn" data-act="down">停止</button>'+
         '<button class="btn btn-sm btn-danger" data-act="rmproj">删除</button>'+
@@ -867,15 +877,8 @@ function loadComposeList(){
         });
       });
     });
-  }).catch(function(){ box.innerHTML = '<div class="empty">加载失败</div>'; });
+  }).catch(function(){ if(isCurrent())box.innerHTML = '<div class="empty">加载失败</div>'; });
 }
-
-// hook compose list into deploy tab
-document.querySelectorAll(".tab").forEach(function(btn){
-  btn.addEventListener("click", function(){
-    if(btn.getAttribute("data-view") === "deploy") loadComposeList();
-  });
-});
 
 // ==================== VOLUMES ====================
 var allVolumes=[];
@@ -1033,9 +1036,10 @@ $("search-vol").addEventListener("input",renderVolumes);
 $("search-net").addEventListener("input",renderNetworks);
 $("chk-all").addEventListener("change",loadContainers);
 $("btn-refresh").addEventListener("click",function(){
-  refreshId++;
+  latestQueries={};
   loadDockerInfo();
   loadOverview();loadContainers();loadImages();loadVolumes();loadNetworks();
+  if($("view-deploy").classList.contains("active"))loadComposeList();
 });
 
 // ==================== INIT ====================
@@ -1054,9 +1058,8 @@ loadContainers();
 // running stat card -> containers view filtered to running
 var cardRunning = document.getElementById("card-running");
 if(cardRunning) cardRunning.addEventListener("click",function(){
+  $("chk-all").checked=false;
   document.querySelector('.tab[data-view="containers"]').click();
-  var chk = document.getElementById("chk-all");
-  if(chk) { chk.checked = false; loadContainers(); }
 });
 
 })();

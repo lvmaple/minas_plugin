@@ -1336,7 +1336,18 @@
       if (!jobs) { toast("无法读取任务，请检查连接后重试", true); return; }
       var fresh = jobs.find(function (job) { return job.id === pick.job.id; });
       if (!fresh) { toast("任务已不存在", true); show("view-jobs"); return; }
+      // 收尾成功后 NAS 会移除续传记录。仅用本次收尾请求的回执确认成功。
+      var pending = state.finishPending, last = fresh.last_stats;
+      var completed = !fresh.resume_available && pending && pending.jobId === fresh.id &&
+        pending.runId && pending.runId === state.resumeRunId &&
+        last && last.status === "ok" && last.job_id === fresh.id &&
+        last.run_id === pending.runId && last.request_id === pending.stats.request_id;
       openBackup(fresh);
+      if (completed) {
+        state.finishPending = null;
+        $("stepPick").hidden = true;
+        renderDone(last.uploaded, last.deleted, [], last, false, last.elapsed_ms);
+      }
     });
   }
 

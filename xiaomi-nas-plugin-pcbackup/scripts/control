@@ -1,18 +1,25 @@
 #!/bin/sh
 # pcbackup 生命周期钩子（真机 action 名：preinstall/postinstall/enable/disable/status/...）
 PLUGIN_NAME="pcbackup"
-HTTPD="$PLUG_SRC_DIR/files/httpd.py"
 LOGDIR="/tmp/${PLUGIN_NAME}"
 PORT="${PLUG_PORT_ALLOC:-9303}"
 HOME_DIR="${PLUG_HOME_DIR:-}"
 if [ -z "$HOME_DIR" ]; then
-  if [ -z "${PLUG_USER:-}" ]; then
-    echo "PLUG_USER 或 PLUG_HOME_DIR 必须设置" >&2
-    exit 2
+  if [ -n "${PLUG_USER:-}" ]; then
+    HOME_DIR="/home/${PLUG_USER}/plugin/${PLUGIN_NAME}"
+  else
+    # A manual invocation has no firmware environment. Only infer an installed home.
+    HOME_DIR="$(CDPATH= cd "$(dirname "$0")/.." && pwd)" || exit 2
+    uid="${HOME_DIR#/home/u}"
+    uid="${uid%/plugin/$PLUGIN_NAME}"
+    case "$uid" in
+      ''|*[!0-9]*) echo "请在已安装的 pcbackup 目录中运行，或设置 PLUG_USER 或 PLUG_HOME_DIR" >&2; exit 2 ;;
+    esac
+    PLUG_USER="u$uid"
   fi
-  HOME_DIR="/home/${PLUG_USER}/plugin/${PLUGIN_NAME}"
 fi
 PLUG_USER="${PLUG_USER:-$(basename "$(dirname "$(dirname "$HOME_DIR")")")}"
+HTTPD="${PLUG_SRC_DIR:-$HOME_DIR/src}/files/httpd.py"
 DATA_DIR="/data/backup/plugins/pcbackup/state"
 
 _write_unit() {

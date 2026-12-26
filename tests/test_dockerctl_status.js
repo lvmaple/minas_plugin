@@ -12,7 +12,7 @@ test('Docker status distinguishes offline, empty and a single failed query acros
   function element(id) {
     if (!nodes.has(id)) {
       nodes.set(id, {
-        events: {}, querySelectorAll() { return []; },
+        events: {}, classList: { contains: () => false }, querySelectorAll() { return []; },
         addEventListener(name, fn) { this.events[name] = fn; }
       });
     }
@@ -65,8 +65,8 @@ test('Docker status distinguishes offline, empty and a single failed query acros
 });
 
 // Exercise the actual card handlers against a one-row list, with no live Docker requests.
-async function actions({ state = 'running', image, stopOK = true, projects } = {}) {
-  const nodes = new Map(), posts = [];
+async function actions({ state = 'running', image, stopOK = true, projects, onRequest } = {}) {
+  const nodes = new Map(), posts = [], requests = [];
   function element(id) {
     if (!nodes.has(id)) {
       nodes.set(id, {
@@ -90,13 +90,19 @@ async function actions({ state = 'running', image, stopOK = true, projects } = {
         }
       });
       nodes.get(id).classList.remove = nodes.get(id).classList.delete;
+      nodes.get(id).classList.contains = nodes.get(id).classList.has;
     }
     return nodes.get(id);
   }
   async function fetch(url, options = {}) {
-    const endpoint = url.split('/api/')[1].split('?')[0];
+    const route = url.split('/api/')[1];
+    const endpoint = route.split('?')[0];
+    requests.push(route);
+    const custom = onRequest && onRequest(route);
     let data = { items: [] };
-    if (options.method === 'POST') {
+    if (custom !== undefined) {
+      data = await custom;
+    } else if (options.method === 'POST') {
       posts.push([endpoint, options.body ? JSON.parse(options.body) : null]);
       data = endpoint.endsWith('/stop') && !stopOK ? { ok: false, error: 'stop refused' } : { ok: true };
     } else if (endpoint === 'containers') {
@@ -107,21 +113,63 @@ async function actions({ state = 'running', image, stopOK = true, projects } = {
     else if (endpoint === 'info') data = { docker_connected: true };
     return { ok: true, json: async () => data };
   }
+  const tabs = ['deploy', 'containers'].map(view => {
+    const tab = element(view + '-tab');
+    tab.innerHTML = 'data-view="' + view + '"';
+    const clicks = [];
+    tab.addEventListener = (name, fn) => { if (name === 'click') clicks.push(fn); };
+    tab.click = () => clicks.forEach(fn => fn());
+    return tab;
+  });
+  element('chk-all').checked = true;
   vm.runInNewContext(source, {
     window: { location: { pathname: '/plugin/123/dockerctl/index.html' } },
-    document: { getElementById: element, querySelectorAll: s => s === '.tab' ? [element('deploy-tab')] : [] },
+    document: {
+      getElementById: element,
+      querySelector: s => tabs.find(tab => s === '.tab[' + tab.innerHTML + ']'),
+      querySelectorAll: s => s === '.tab' ? tabs : s === '.view' ? [element('view-deploy'), element('view-containers')] : []
+    },
     fetch, confirm: () => true, setTimeout() {}, clearTimeout() {}, setInterval() {}
   });
   if (image) element('btn-refresh').click();
-  if (projects) {
-    element('deploy-tab').innerHTML = 'data-view="deploy"';
-    element('deploy-tab').click();
-  }
+  if (projects) element('deploy-tab').click();
   await settle();
-  return { element, posts };
+  return { element, posts, requests };
 }
 
-test('a Compose query failure is distinct from a project with no running services', async () => {
+test('running shortcut issues a single filtered query and ignores a late all-containers response', async () => {
+  let complete;
+  const { element, requests } = await actions({ onRequest(route) {
+    if (route === 'containers?all=1') return new Promise(resolve => { complete = resolve; });
+  } });
+  element('card-running').click();
+  await settle();
+  assert.equal(element('chk-all').checked, false);
+  assert.deepEqual(requests.filter(s => s.startsWith('containers?')), ['containers?all=1', 'containers?all=0']);
+  complete({ items: [{ ID: 'old', Names: 'stopped', State: 'exited' }] });
+  await settle();
+  assert.match(element('container-list').innerHTML, /data-name="demo"/);
+  assert.doesNotMatch(element('container-list').innerHTML, /stopped/);
+});
+
+test('a stale filter failure cannot replace the current container list', async () => {
+  let fail;
+  const { element, requests } = await actions({ onRequest(route) {
+    if (route === 'containers?all=0') return new Promise((_, reject) => { fail = reject; });
+  } });
+  const filter = element('chk-all');
+  filter.checked = false;
+  filter.events.change();
+  filter.checked = true;
+  filter.events.change();
+  await settle();
+  fail(new Error('offline'));
+  await settle();
+  assert.match(element('container-list').innerHTML, /data-name="demo"/);
+  assert.equal(requests.filter(s => s === 'info').length, 1);
+});
+
+test('Compose counts returned containers separately from query failures', async () => {
   const { element } = await actions({ projects: [
     { name: 'unavailable', error: 'bad <config>', services: [] },
     { name: 'stopped', services: [] },
@@ -130,10 +178,53 @@ test('a Compose query failure is distinct from a project with no running service
   const html = element('compose-list').innerHTML;
   assert.match(html, /查询失败/);
   assert.match(html, /bad &lt;config&gt;/);
-  assert.equal(html.match(/0 个服务/g)?.length, 1);
-  assert.match(html, /1 个服务/);
+  assert.equal(html.match(/0 个容器/g)?.length, 1);
+  assert.match(html, /1 个容器/);
   for (const action of ['down', 'rmproj']) {
     assert.equal(html.split('data-act="' + action + '"').length - 1, 3);
+  }
+});
+
+test('refresh on the deploy tab replaces an older pending Compose query', async () => {
+  let complete;
+  const { element, requests } = await actions({ onRequest(route) {
+    if (route !== 'compose') return;
+    if (!complete) return new Promise(resolve => { complete = resolve; });
+    return { items: [{ name: 'updated', services: [] }] };
+  } });
+  element('deploy-tab').click();
+  element('btn-refresh').click();
+  await settle();
+  complete({ items: [] });
+  await settle();
+  assert.match(element('compose-list').innerHTML, /updated/);
+  element('containers-tab').click();
+  element('btn-refresh').click();
+  await settle();
+  assert.equal(requests.filter(s => s === 'compose').length, 2);
+});
+
+test('a failed or interrupted deployment reloads projects and exposes cleanup actions', async () => {
+  for (const interrupted of [false, true]) {
+    const projects = [];
+    const { element, requests, posts } = await actions({ projects, onRequest(route) {
+      if (route !== 'deploy/compose') return;
+      projects.push({ name: 'demo', deployment_failed: true, services: [{ ID: 'abc' }] });
+      if (interrupted) return Promise.reject(new Error('offline'));
+      return { ok: false, error: 'failed' };
+    } });
+    element('compose-yaml').value = 'services: {}';
+    element('btn-deploy-compose').click();
+    await settle();
+    assert.equal(element('btn-deploy-compose').disabled, false);
+    assert.equal(requests.filter(s => s === 'compose').length, 2);
+    const html = element('compose-list').innerHTML;
+    assert.match(html, /部署未完成，请检查容器/);
+    assert.match(html, /data-act="down"/);
+    assert.match(html, /data-act="rmproj"/);
+    element(interrupted ? 'compose-list-rmproj' : 'compose-list-down').click();
+    await settle();
+    assert.deepEqual(posts, [[interrupted ? 'compose/demo/remove' : 'compose/demo/down', null]]);
   }
 });
 
