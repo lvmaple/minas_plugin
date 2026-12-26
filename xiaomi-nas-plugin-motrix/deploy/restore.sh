@@ -15,6 +15,7 @@ fi
 UID_NUM="${1:?Usage: sh restore.sh <NAS_UID>}"
 USER_NAME="u${UID_NUM}"
 BACKUP=/data/backup/plugins/motrix
+[ ! -d "$BACKUP/owner/inactive" ] || exit 0
 HOME_DIR="/home/${USER_NAME}/plugin/motrix"
 LIST_FILE="/data/plugin/${USER_NAME}.list"
 RECOVERY_BUNDLE="$(python3 - "$HOME_DIR" "$BACKUP" "$LIST_FILE" <<'PYHOME'

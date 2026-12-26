@@ -88,6 +88,42 @@ class MotrixPatchTests(unittest.TestCase):
                            if not p.name.startswith('window-chrome-motrix-'))
         self.assertIn('/api/' + '1' * 64, assets)
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is required to run the patched file list')
+    def test_file_list_never_turns_a_multifile_task_into_one_download(self):
+        result = self.run_patch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = self.ui / 'assets/index-CCC-_WZ2.js'
+        # Execute the patched inspector expression with the same file hook inputs.
+        script = r"""
+const assert = require('node:assert/strict');
+const bundle = require('node:fs').readFileSync(process.argv[1], 'utf8');
+const start = bundle.indexOf('{files:_tf}=GB(e.id,i)');
+const end = bundle.indexOf(',o=e.bt?.selectedFiles', start);
+assert.ok(start >= 0 && end > start);
+const inspect = new Function('e', 'GB', 'i', 'tp', 'let ' + bundle.slice(start, end) + '; return a');
+const types = {Http: 'http', Ftp: 'ftp', Bt: 'bt', Magnet: 'magnet', Metalink: 'metalink'};
+function rows(type, fileCount, files = []) {
+    const e = {type, fileCount, status: 'completed', finalName: 'Pack', sizeWhenDone: 30,
+               saveDir: '/nas/pool0/u1234/data/downloads'};
+    return inspect(e, () => ({files}), false, types);
+}
+for (const type of ['bt', 'magnet', 'metalink']) {
+    assert.deepEqual(rows(type, 2), []);
+    assert.deepEqual(rows(type, 0), []);
+    assert.equal(rows(type, 1).length, 1);
+}
+const real = [{index: 1, path: 'Pack/a.mkv', size: 25}, {index: 2, path: 'Pack/a.srt', size: 5}];
+assert.deepEqual(rows('bt', 2, real), real.map(f => ({...f, path: '我的数据/downloads/' + f.path})));
+assert.deepEqual(rows('http', 2), []);
+for (const type of ['http', 'ftp']) {
+    assert.equal(rows(type, 0)[0].path, '我的数据/downloads/Pack');
+    assert.equal(rows(type, 1)[0].size, 30);
+}
+"""
+        result = subprocess.run(['node', '-e', script, str(bundle)], capture_output=True,
+                                text=True, encoding='utf-8', timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 class MotrixProxyTests(unittest.TestCase):
     def serve(self, handler):
@@ -418,7 +454,9 @@ exec /bin/cp "$@"''')
         (package / 'deploy/motrix-nginx.conf.tmpl').write_text(f'# {version}\n')
         (package / 'deploy/patch-web-assets.py').write_text('# fixture\n')
         boot_registration = package / 'deploy/boot_registration.py'
-        boot_registration.write_text(f'import runpy\nwrite_json = runpy.run_path({str(BOOT_REGISTRATION)!r})["write_json"]\n')
+        boot_registration.write_text(
+            f'import runpy\nhelpers = runpy.run_path({str(BOOT_REGISTRATION)!r})\n'
+            'write_json = helpers["write_json"]\nenable_on_deploy = helpers["enable_on_deploy"]\n')
         env = dict(self.env, ROOT=str(package), HOME_DIR=str(self.plugin_home), BACKUP_DIR=str(self.backup),
                    LIST_FILE=str(list_path), UID_NUM='1234', USER_NAME='u1234', BOOT_REGISTRATION=str(boot_registration))
         return subprocess.run(['sh', '-eu'], input=stage, env=env, capture_output=True, text=True, timeout=5)

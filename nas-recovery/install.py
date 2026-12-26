@@ -8,11 +8,18 @@ from pathlib import Path
 import re
 import runpy
 import stat
+import subprocess
 import sys
 import tempfile
 
 
 ROOT = Path('/data/backup/plugins/startup')
+DOCKER_WAIT = Path('/etc/systemd/system/docker.service.d/50-minas-pool.conf')
+DOCKER_EVENT = Path('/etc/syshotplug/docker/45.minas-plugin-startup')
+DOCKER_HOOK = '''#!/bin/sh
+[ "${ACTION:-}" = up ] || exit 0
+exec /usr/bin/python3 -I -B /data/backup/plugins/startup/reconcile.py --apply --source docker
+'''
 # Pool events may run their hooks one after another: stay behind the firmware's
 # plugin boot (40.plugin) and ahead of owner hooks near 98/99 that may never exit.
 EVENT = Path('/etc/syshotplug/pool/45.minas-plugin-startup')
@@ -55,28 +62,36 @@ def atomic_write(path, data, mode):
             os.unlink(name)
 
 
-def install(uid, plugins, event, source):
+def install(uid, plugins, event, source, *, docker_wait=False):
     for parent in reversed(ROOT.parents):
         secure_dir(parent)
     secure_dir(ROOT, create=True)
-    target = str(ROOT / 'pool-event.sh')
-    if event:
-        secure_dir(EVENT.parent)
-        if os.path.lexists(EVENT) and (not EVENT.is_symlink() or os.readlink(EVENT) != target):
-            raise ValueError('pool event name is occupied by another entry')
+    links = [(EVENT, str(ROOT / 'pool-event.sh'))] if event else []
+    if docker_wait:
+        links.append((DOCKER_EVENT, str(ROOT / 'docker-event.sh')))
+    for link, target in links:
+        secure_dir(link.parent)
+        if os.path.lexists(link) and (not link.is_symlink() or os.readlink(link) != target):
+            raise ValueError(f'event name is occupied by another entry: {link}')
     body = source.read_bytes()
     compile(body, 'reconcile.py', 'exec')
     config = (json.dumps({'uid': uid, 'plugins': list(plugins)}) + '\n').encode()
     files = ((ROOT / 'reconcile.py', body, 0o600),
              (ROOT / 'pool-event.sh', HOOK.encode('ascii'), 0o700),
              (ROOT / 'config.json', config, 0o600))
+    if docker_wait:
+        secure_dir(DOCKER_WAIT.parent, create=True)
+        condition = (f'[Service]\nExecCondition=/usr/bin/python3 -I -B '
+                     f'{ROOT}/reconcile.py --wait-docker-pool\n').encode()
+        files += ((DOCKER_WAIT, condition, 0o644),
+                  (ROOT / 'docker-event.sh', DOCKER_HOOK.encode('ascii'), 0o700))
     for path, _, _ in files:
         validate_destination(path)
     for path, data, mode in files:
         atomic_write(path, data, mode)
-    if event and not os.path.lexists(EVENT):
-        # A normal symlink registration. Firmware may remove it on upgrade.
-        os.symlink(target, EVENT)
+    for link, target in links:
+        if not os.path.lexists(link):
+            os.symlink(target, link)
 
 
 def check_registrations(uid, plugins, check, home_root=Path('/home'), data_root=Path('/data/plugin')):
@@ -115,7 +130,11 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--pool-event', action='store_true', help='register the firmware pool event if supported')
     mode.add_argument('--check-only', action='store_true', help='check existing packages and registration without installing')
+    parser.add_argument('--docker-wait', action='store_true',
+                        help='gate Docker on the configured Btrfs pool before its first write')
     args = parser.parse_args(argv)
+    if args.docker_wait and not (args.pool_event or args.check_only):
+        parser.error('--docker-wait requires --pool-event or --check-only')
     if not re.fullmatch(r'[1-9][0-9]{0,19}', args.uid):
         parser.error('--uid must be a nonzero NAS user number')
     if len(args.plugins) != len(set(args.plugins)):
@@ -126,10 +145,18 @@ def main(argv=None):
         here = Path(__file__).resolve().parent
         check = runpy.run_path(str(here / 'boot_registration.py'))['check']
         check_registrations(args.uid, args.plugins, check)
+        if args.docker_wait:
+            nas = runpy.run_path(str(here / 'reconcile.py'))['Nas']()
+            root = nas.configured_root()
+            if root is None or not nas.mounted_pool(root):
+                raise ValueError('verify the configured Docker data root on the writable Btrfs pool first')
         if args.check_only:
             print('Selected plugins meet the local cold-boot registration checks.')
             return 0
-        install(args.uid, args.plugins, args.pool_event, here / 'reconcile.py')
+        install(args.uid, args.plugins, args.pool_event, here / 'reconcile.py', docker_wait=args.docker_wait)
+        if args.docker_wait:
+            if subprocess.run(['/usr/bin/systemctl', 'daemon-reload']).returncode:
+                raise OSError('Docker condition written but systemd reload failed')
     except (OSError, ValueError, SyntaxError) as exc:
         print(f'Recovery install not completed: {exc}', file=sys.stderr)
         return 1

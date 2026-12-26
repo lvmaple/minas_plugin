@@ -15,7 +15,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PLUG_PORT", "9301"))
-START_TIME = time.time()
 UPS_SHUTDOWN_AFTER_SEC = 300
 UPS_TIMER_FILE = "/run/sysmon/ups-timer.json"
 
@@ -37,6 +36,14 @@ def read_proc_meminfo():
     except OSError:
         pass
     return info
+
+
+def read_uptime():
+    try:
+        with open("/proc/uptime", encoding="ascii") as f:
+            return int(float(f.read().split()[0]))
+    except (OSError, IndexError, ValueError, OverflowError):
+        return 0
 
 
 def read_loadavg():
@@ -101,45 +108,48 @@ def disk_usage(path="/"):
 
 # ── 温度 / 风扇 ─────────────────────────────────────────────
 
-def read_temps():
+def _temperature_key(name):
+    key = name.lower().replace("_", "-")
+    return "cpu" if "cpu" in key or "soc" in key else key
+
+
+def read_temps(sys_class="/sys/class"):
     """从 /sys/class/hwmon 与 thermal_zone 收集温度传感器。"""
     sensors = []
+    hwmon_keys = set()
     drive_counter = 1
 
     # hwmon 节点（CPU、NVMe、主板等）
-    base = "/sys/class/hwmon"
+    base = os.path.join(sys_class, "hwmon")
     if os.path.isdir(base):
         for name in sorted(os.listdir(base)):
             hw = os.path.join(base, name)
-            # 读传感器标签
-            labels = {}
-            for f in os.listdir(hw):
+            try:
+                with open(os.path.join(hw, "name")) as stream:
+                    chip = stream.read().strip()
+            except OSError:
+                chip = ""
+            for f in sorted(os.listdir(hw)):
                 if f.startswith("temp") and f.endswith("_input"):
-                    idx = f[5:-6]  # tempN_input → N
-                    val_path = os.path.join(hw, f)
-                    label = ""
-                    for suffix in ("_label",):
-                        lp = os.path.join(hw, "temp" + idx + suffix)
-                        if os.path.isfile(lp):
-                            try:
-                                label = open(lp).read().strip()
-                            except OSError:
-                                pass
+                    channel = f[:-6]  # tempN_input → tempN
                     try:
-                        raw = int(open(val_path).read().strip())
+                        with open(os.path.join(hw, channel + "_label")) as stream:
+                            label = stream.read().strip()
+                    except OSError:
+                        label = ""
+                    try:
+                        with open(os.path.join(hw, f)) as stream:
+                            raw = int(stream.read().strip())
                     except (OSError, ValueError):
                         continue
                     # hwmon 一般为毫摄氏度
                     celsius = raw / 1000.0 if raw > 200 else float(raw)
-                    chip = ""
-                    try:
-                        chip = open(os.path.join(hw, "name")).read().strip()
-                    except OSError:
-                        pass
-                    display = label or ("temp" + idx)
+                    key = _temperature_key(chip)
+                    display = label or ("CPU" if key == "cpu" else channel)
                     if chip == "drivetemp":
                         display = f"硬盘{drive_counter}"
                         drive_counter += 1
+                    hwmon_keys.update((key, _temperature_key(display)))
                     sensors.append({
                         "source": "hwmon",
                         "chip": chip or name,
@@ -147,33 +157,31 @@ def read_temps():
                         "celsius": round(celsius, 1),
                     })
 
-    # thermal_zone 兜底
-    tz_base = "/sys/class/thermal"
-    if os.path.isdir(tz_base) and len(sensors) < 3:
+    # 按芯片或标签补齐 hwmon 未覆盖的温度，磁盘数量不影响 CPU 采集。
+    tz_base = os.path.join(sys_class, "thermal")
+    if os.path.isdir(tz_base):
         for name in sorted(os.listdir(tz_base)):
             if not name.startswith("thermal_zone"):
                 continue
             tdir = os.path.join(tz_base, name)
-            tfile = os.path.join(tdir, "temp")
-            if not os.path.isfile(tfile):
+            try:
+                with open(os.path.join(tdir, "type")) as stream:
+                    typ = stream.read().strip() or name
+            except OSError:
+                typ = name
+            key = _temperature_key(typ)
+            if key in hwmon_keys:
                 continue
             try:
-                raw = int(open(tfile).read().strip())
+                with open(os.path.join(tdir, "temp")) as stream:
+                    raw = int(stream.read().strip())
             except (OSError, ValueError):
                 continue
             celsius = raw / 1000.0 if raw > 200 else float(raw)
-            typ = ""
-            try:
-                typ = open(os.path.join(tdir, "type")).read().strip()
-            except OSError:
-                pass
-            display = typ or name
-            if "cpu" in display.lower() or "soc" in display.lower():
-                display = "CPU"
             sensors.append({
                 "source": "thermal",
-                "chip": typ or name,
-                "label": display,
+                "chip": typ,
+                "label": "CPU" if key == "cpu" else typ,
                 "celsius": round(celsius, 1),
             })
 
@@ -462,7 +470,7 @@ def collect_info():
             "hostname": socket.gethostname(),
             "platform": platform.platform(),
             "kernel": platform.release(),
-            "uptime_sec": int(time.time() - START_TIME),
+            "uptime_sec": read_uptime(),
             "cpu": {
                 "percent": cpu_percent(),
                 "cores": os.cpu_count() or 1,

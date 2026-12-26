@@ -1,16 +1,21 @@
 #!/bin/sh
-# Leave confirmed platform boot callbacks to the existing recovery service.
-if [ "${1:-}" = enable ] && [ "$(id -u)" != 0 ]; then
-    boot_context="$(dirname "$0")/plugincenter-boot.sh"
-    if [ -r "$boot_context" ] && /bin/sh "$boot_context" "${PPID:-}"; then exit 0; fi
-fi
+PLUGIN_NAME=motrix
 DOCKER=/data/docker/docker
 NAME=motrix-server
+
+_start() {
+    "$DOCKER" start "$NAME" >/dev/null || return 1
+    if [ -f "$unit_dir/$service" ]; then
+        systemctl restart "$service"
+    fi
+}
+
+lifecycle="$(dirname "$0")/plugin-lifecycle.sh"
+[ -f "$lifecycle" ] || lifecycle="$(dirname "$0")/../../nas-recovery/plugin-lifecycle.sh"
+. "$lifecycle"
+
 case "$1" in
-  preinstall|preupgrade|postupgrade) exit 0 ;;
-  postinstall|enable|start) "$DOCKER" start "$NAME" >/dev/null 2>&1 || exit 1 ;;
-  disable|stop|preuninstall) "$DOCKER" stop "$NAME" >/dev/null 2>&1 || true ;;
-  postuninstall) exit 0 ;;
+  postinstall|start) _start; exit $? ;;
   status)
     if [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; then
       echo running; exit 0

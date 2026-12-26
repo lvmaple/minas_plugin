@@ -100,6 +100,76 @@ class WorkflowTests(unittest.TestCase):
         return dict({"run_id": info["run_id"], "generation": info["generation"],
                      "request_id": uuid.uuid4().hex, "failed": 0}, **kwargs)
 
+    def test_adoption_tracks_both_mtimes_without_touching_existing_files(self):
+        files = []
+        for name, drift in (("unchanged", 1500), ("pc", -1500), ("nas", 2000)):
+            path = Path(self.job["destination"]) / name
+            path.write_bytes(b"hello")
+            stamp = (self.mtime + drift) * 1000000
+            os.utime(path, ns=(stamp, stamp))
+            files.append({"p": name, "s": 5, "m": self.mtime})
+        first = self.scan(files)
+        self.assertEqual((first["adopted"], first["upload"]), (3, []))
+        info = self.checkpoint(first)
+        self.assertEqual(backend.finish_run(self.job, self.stats(info, adopted=3))[1]["status"], "ok")
+        backend._MANIFEST_CACHE.clear()  # Rebuild from the journal after a restart.
+        second = self.scan(files)
+        self.assertEqual((second["skipped"], second["upload"]), (3, []))
+        unchanged = Path(self.job["destination"]) / "unchanged"
+        self.assertEqual(unchanged.stat().st_mtime_ns, (self.mtime + 1500) * 1000000)
+
+        # Neither side gets the initial two-second tolerance on later scans.
+        backend._MANIFEST_CACHE.clear()  # Now read the compacted manifest.
+        files[1]["m"] += 5
+        stamp = (self.mtime + 1995) * 1000000
+        os.utime(unchanged.parent / "nas", ns=(stamp, stamp))
+        third = self.scan(files)
+        self.assertEqual(third["upload"], [["nas", 5], ["pc", 5]])
+        self.assertEqual((third["skipped"], third["repaired"]), (1, 1))
+
+    def test_create_and_edit_cannot_share_a_backup_directory(self):
+        original = self.seed("first-PC.txt")
+        backend.compact_manifest(self.job)
+        for destination in ({"dest_sub": "/backup/"}, {"destination": str(original.parent)}):
+            code, message = backend.create_job({"name": "other", **destination})
+            self.assertEqual(code, 409)
+            self.assertIn(self.job["name"], message)
+        self.assertEqual(list(backend.load_jobs()), [self.job["id"]])
+
+        code, result = backend.create_job({"name": "other", "dest_sub": "separate"})
+        self.assertEqual(code, 200)
+        other = result["id"]
+        self.assertEqual(backend.update_job(other, {"dest_sub": "separate"})[0], 200)
+        before = backend.load_jobs()
+        self.assertEqual(backend.update_job(other, {"dest_sub": "backup"})[0], 409)
+        self.assertEqual(backend.load_jobs(), before)
+        self.job = before[other]
+        plan = self.scan([{"p": "second-PC.txt", "s": 5, "m": self.mtime}])
+        self.assertEqual(plan["deleted"], [])
+        self.assertEqual(original.read_bytes(), b"hello")
+
+    def test_legacy_shared_destination_blocks_scan_and_pending_writes_until_edited(self):
+        original = self.seed("first-PC.txt")
+        plan = self.scan([])
+        checkpoint = self.checkpoint(plan)
+        second = dict(self.job, id="5678abcd", name="other")
+        backend.save_jobs({self.job["id"]: self.job, second["id"]: second})
+        code, error = self.request("scan", {"folder": "docs", "files": [], "replace_resume": True})
+        self.assertEqual(code, 409)
+        self.assertIn(second["name"], error["message"])
+        self.assertEqual(self.request("resume", method="GET")[0], 409)
+        self.assertTrue(Path(backend.resume_path(self.job)).exists())
+        self.assertEqual(self.request("deleted", {"paths": plan["deleted"], "mode": "del",
+                                                  "generation": plan["generation"]})[0], 409)
+        self.assertEqual(original.read_bytes(), b"hello")
+        self.assertEqual(backend.job_summary(second)["files"], 0)
+        self.assertEqual(backend.update_job(second["id"], {"dest_sub": "separate"})[0], 200)
+        code, resumed = self.request("resume", method="GET")
+        self.assertEqual(code, 200)
+        self.assertEqual(resumed["run_id"], checkpoint["run_id"])
+        self.job = backend.load_jobs()[second["id"]]
+        self.assertEqual(self.scan([])["deleted"], [])
+
     def test_latest_source_confirmation_fences_delayed_change_back_to_original(self):
         session = uuid.uuid4().hex
         plan = self.scan([{"p": "a.txt", "s": 5, "m": self.mtime}])

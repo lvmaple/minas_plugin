@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 DEPLOY = {'pcbackup': 'deploy.sh', 'dockerctl': 'deploy.sh', 'sysmon': 'deploy2.sh'}
 BOOT_REGISTRATION = REPO / 'nas-recovery' / 'boot_registration.py'
 BOOT_HELPER = BOOT_REGISTRATION.with_name('plugincenter-boot.sh')
+LIFECYCLE = BOOT_REGISTRATION.with_name('plugin-lifecycle.sh')
 
 
 def heredoc(source, tag):
@@ -41,6 +42,7 @@ class PluginPersistenceTests(unittest.TestCase):
         bootstrap.mkdir()
         for source in (BOOT_REGISTRATION, BOOT_HELPER):
             (bootstrap / source.name).write_bytes(source.read_bytes().replace(b'\r\n', b'\n'))
+        (bootstrap / LIFECYCLE.name).write_text(self.rewrite(LIFECYCLE.read_text(encoding='utf-8')))
         self.packaged_boot_registration = bootstrap / BOOT_REGISTRATION.name
         self.log = self.root / 'commands'
         self.list_file = self.root / 'data/plugin/u1234.list'
@@ -183,6 +185,168 @@ exit 0''')
     def restore(self, plugin):
         return subprocess.run(self.restore_command(plugin), env=dict(self.env, TEST_RESTORING='1'),
                               capture_output=True, text=True, timeout=15)
+
+    def lifecycle(self, plugin, action, *, plugincenter_action=None, **extra):
+        home = self.home(plugin)
+        env = dict(self.env, PLUG_HOME_DIR=str(home), PLUG_SRC_DIR=str(home / 'src'),
+                   PLUG_USER='u1234', **extra)
+        command = ['sh', str(home / 'scripts/control'), action]
+        if plugincenter_action is not None:
+            args = plugincenter_action.split()
+            # With "-u u1234 update", the Python stand-in takes u1234 as its script.
+            script = args[1] if args[0] == '-u' else args[0]
+            (self.root / script).write_text(
+                'import subprocess, sys\n'
+                'raise SystemExit(subprocess.call(sys.argv[-3:]))\n')
+            command = [sys.executable, '-c',
+                       'import os, sys; os.execv(sys.executable, ["/usr/bin/plugincenter", *sys.argv[1:]])',
+                       *args, *command]
+        return subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+
+    def test_plugincenter_update_cleanup_preserves_the_existing_recovery_policy(self):
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                restore_unit = self.root / 'etc/systemd/system' / f'{plugin}-restore.service'
+                restore_unit.touch()
+                self.log.write_text('')
+                for action in ('disable', 'preuninstall', 'postuninstall'):
+                    out = self.lifecycle(plugin, action, plugincenter_action='update', PLUG_ACTION='uninstall')
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertFalse((self.backup(plugin) / 'owner/inactive').exists(), action)
+                service = 'motrix-web-proxy' if plugin == 'motrix' else plugin
+                self.assertIn(f'stop {service}.service', self.log.read_text().splitlines())
+                self.assertNotIn('disable ', self.log.read_text())
+                self.assertTrue(restore_unit.is_file())
+                shutil.rmtree(self.home(plugin))
+                self.list_file.write_text('{}')
+                out = self.restore(plugin)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(plugin, json.loads(self.list_file.read_text()))
+
+    def test_plugincenter_update_stop_denial_does_not_set_or_clear_owner_disable(self):
+        plugin = 'dockerctl'
+        self.assertEqual(self.restore(plugin).returncode, 0)
+        self.stub('systemctl', 'echo "access denied" >&2; exit 1')
+        marker = self.backup(plugin) / 'owner/inactive'
+        for caller, disabled in (('-u u1234 update', False), ('-u u1234 uninstall', True), ('update', True)):
+            for action in ('disable', 'preuninstall', 'postuninstall'):
+                out = self.lifecycle(plugin, action, plugincenter_action=caller,
+                                     PLUG_ACTION='uninstall', TEST_PLUGIN_EUID='1234')
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('access denied', out.stderr)
+                self.assertEqual(marker.exists(), disabled, (caller, action))
+
+    def test_uninstall_stops_before_removing_units_and_does_not_restore_user_removal(self):
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                service = 'motrix-web-proxy' if plugin == 'motrix' else plugin
+                units = self.root / 'etc/systemd/system'
+                (units / f'{plugin}-restore.service').touch()
+                saved = self.backup(plugin) / 'operator-data'
+                saved.write_text('preserve')
+                self.log.write_text('')
+                for action in ('disable', 'postuninstall'):
+                    out = self.lifecycle(plugin, action, PLUG_ACTION='uninstall')
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                calls = self.log.read_text().splitlines()
+                self.assertIn(f'stop {service}.service', calls)
+                self.assertLess(calls.index(f'stop {service}.service'), calls.index(f'disable {service}.service'))
+                self.assertIn(f'disable {plugin}-restore.service', calls)
+                if plugin == 'motrix':
+                    self.assertLess(calls.index(f'stop {service}.service'), calls.index('docker stop motrix-server'))
+                self.assertFalse((units / f'{service}.service').exists())
+                self.assertFalse((units / f'{plugin}-restore.service').exists())
+                self.assertEqual(saved.read_text(), 'preserve')
+                shutil.rmtree(self.home(plugin))
+                self.list_file.write_text('{}')
+                self.log.write_text('')
+                out = self.restore(plugin)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(self.log.read_text(), '')
+                self.assertFalse(self.home(plugin).exists())
+                self.assertNotIn(plugin, json.loads(self.list_file.read_text()))
+
+    def test_owner_disable_survives_registration_loss_and_explicit_enable_reverses_it(self):
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                service = 'motrix-web-proxy' if plugin == 'motrix' else plugin
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                unit = self.root / 'etc/systemd/system' / f'{service}.service'
+                self.log.write_text('')
+                out = self.lifecycle(plugin, 'disable')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(f'disable {service}.service', self.log.read_text().splitlines())
+                self.assertIn('ConditionPathExists=!' + str(self.backup(plugin) / 'owner/inactive'),
+                              unit.read_text())
+                self.list_file.write_text('{}')
+                self.log.write_text('')
+                self.assertEqual(self.enable_as_plugin_user(plugin, plugincenter_action='boot').returncode, 0)
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                self.assertEqual(self.log.read_text(), '')
+                out = self.lifecycle(plugin, 'enable')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                commands = self.log.read_text().splitlines()
+                self.assertIn(f'enable {service}.service', commands)
+                if plugin == 'motrix':
+                    self.assertIn('docker start motrix-server', commands)
+                    self.assertIn('restart motrix-web-proxy.service', commands)
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                self.assertIn(plugin, json.loads(self.list_file.read_text()))
+
+    def test_plain_stop_is_temporary_and_postuninstall_alone_stops_services(self):
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                self.assertEqual(self.lifecycle(plugin, 'stop').returncode, 0)
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                self.assertFalse((self.backup(plugin) / 'owner/inactive').exists())
+                self.log.write_text('')
+                out = self.lifecycle(plugin, 'postuninstall')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                service = 'motrix-web-proxy' if plugin == 'motrix' else plugin
+                self.assertIn(f'stop {service}.service', self.log.read_text().splitlines())
+                self.assertTrue((self.backup(plugin) / 'owner/inactive').exists())
+
+    def test_plugin_user_disable_blocks_restore_and_coordinator_even_when_stop_is_denied(self):
+        plugin = 'sysmon'
+        self.assertEqual(self.restore(plugin).returncode, 0)
+        unit = self.root / 'etc/systemd/system/sysmon.service'
+        owner = self.backup(plugin) / 'owner'
+        self.assertEqual((owner.stat().st_gid, stat.S_IMODE(owner.stat().st_mode)), (os.getgid(), 0o770))
+        self.stub('systemctl', 'echo "$*" >> "$TEST_COMMANDS"; echo "access denied" >&2; exit 1')
+        denied = self.lifecycle(plugin, 'disable', TEST_PLUGIN_EUID='1234')
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn('access denied', denied.stderr)
+        self.assertTrue(unit.exists())
+        self.assertTrue((owner / 'inactive').is_dir())
+        self.log.write_text('')
+        self.assertEqual(self.restore(plugin).returncode, 0)
+        self.assertEqual(self.log.read_text(), '')
+        entry = json.loads(self.list_file.read_text())[plugin]
+        nas = runpy.run_path(str(BOOT_REGISTRATION.with_name('reconcile.py')))['Nas']()
+        paths = {'PLUGIN_HOME_ROOT': self.root / 'home', 'PLUGIN_BACKUPS': self.root / 'data/backup/plugins'}
+        with patch.dict(nas.installed_files.__func__.__globals__, paths):
+            self.assertFalse(nas.installed_files('1234', plugin, entry))
+            self.assertNotEqual(self.enable_as_plugin_user(plugin).returncode, 0)
+            self.assertTrue((owner / 'inactive').is_dir())
+            self.stub('systemctl', 'exit 0')
+            self.assertEqual(self.enable_as_plugin_user(plugin).returncode, 0)
+            self.assertTrue(nas.installed_files('1234', plugin, entry))
+
+    def test_explicit_deploy_after_uninstall_restores_startup_without_discarding_state(self):
+        self.state.mkdir()
+        task = self.state / 'jobs.json'
+        task.write_text('{"existing":{}}')
+        self.assertEqual(self.lifecycle('pcbackup', 'preuninstall').returncode, 0)
+        self.assertTrue((self.backup() / 'owner/inactive').exists())
+        shutil.rmtree(self.home())
+        installed = self.install_stage('pcbackup')
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertFalse((self.backup() / 'owner/inactive').exists())
+        self.assertEqual(self.restore('pcbackup').returncode, 0)
+        self.assertEqual(task.read_text(), '{"existing":{}}')
 
     def restore_command(self, plugin):
         return ['sh', str(self.scripts[plugin])] + (['1234', '192.0.2.10'] if plugin == 'motrix' else [])
@@ -427,18 +591,8 @@ done | sha256sum
         self.assertEqual(unit.read_bytes(), before)
 
     def enable_as_plugin_user(self, plugin, *, plugincenter_action=None):
-        home = self.home(plugin)
-        env = dict(self.env, TEST_PLUGIN_EUID='1234', PLUG_ACTION='enable',
-                   PLUG_SRC_DIR=str(home / 'src'), PLUG_HOME_DIR=str(home), PLUG_USER='u1234')
-        command = ['sh', str(home / 'scripts/control'), 'enable']
-        if plugincenter_action is not None:
-            (self.root / plugincenter_action).write_text(
-                'import subprocess, sys\n'
-                'raise SystemExit(subprocess.call(sys.argv[1:]))\n')
-            command = [sys.executable, '-c',
-                       'import os, sys; os.execv(sys.executable, ["/usr/bin/plugincenter", *sys.argv[1:]])',
-                       plugincenter_action, *command]
-        return subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=5)
+        return self.lifecycle(plugin, 'enable', plugincenter_action=plugincenter_action,
+                              TEST_PLUGIN_EUID='1234', PLUG_ACTION='enable')
 
     def test_plugincenter_boot_enable_acknowledges_without_starting_root_services(self):
         self.stub('nohup', 'printf "%s\\n" "nohup $*" >> "$TEST_COMMANDS"; exit 1')

@@ -153,6 +153,73 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn(('pcbackup', 'waiting_for_backup_storage'), self.events)
         self.assertIn(('motrix', 'waiting_for_docker_storage'), self.events)
 
+    def test_prestart_waits_for_real_data_mount_without_contacting_docker(self):
+        clock = FakeClock()
+        self.nas.active.clear()
+        self.nas.mounted_pool = lambda path: '390' if path == self.nas.root and clock.now >= 116 else None
+        with patch.dict(M['main'].__globals__, {'time': clock, 'Nas': lambda: self.nas}):
+            self.assertEqual(M['main'](['--wait-docker-pool']), 0)
+        self.assertEqual(clock.now, 116)
+        self.assertEqual(self.nas.calls, [])
+
+    def test_prestart_never_approves_tmpfs_on_timeout(self):
+        clock = FakeClock()
+        self.nas.mount = None
+        with patch.dict(M['main'].__globals__, {'time': clock, 'Nas': lambda: self.nas}):
+            self.assertEqual(M['main'](['--wait-docker-pool']), 1)
+        self.assertEqual(clock.now, 160)
+        self.assertEqual(self.nas.calls, [])
+
+    def test_mount_event_during_docker_start_waits_for_existing_start(self):
+        clock = FakeClock()
+        old_unit = self.nas.unit
+
+        def unit(name):
+            result = old_unit(name)
+            if name == 'docker.service' and clock.now < 104:
+                result['ActiveState'] = 'activating'
+            return result
+
+        self.nas.unit = unit
+        self.nas.storage = True
+        self.nas.api_ids = ORIGINAL_IDS
+        self.nas.total = self.nas.running = len(ORIGINAL_IDS)
+        with patch.dict(M['reconcile'].__globals__, {'time': clock}):
+            self.run_pass()
+        self.assertEqual(clock.now, 104)
+        self.assertEqual(self.nas.calls, [('start', name) for name in PLUGINS.values()])
+
+    def test_early_docker_event_only_requeues_an_empty_tmpfs_daemon_once(self):
+        self.nas.mount = None
+        self.nas.load_pool_condition = lambda: True
+        self.nas.queue_docker_restart = lambda: self.nas.calls.append('queued') or True
+        for _ in range(2):
+            M['early_docker'](self.nas, '1234', set(PLUGINS), lambda key: self.attempted.add(key) or True,
+                              lambda *e: self.events.append(e), self.attempted.__contains__)
+        self.assertEqual(self.nas.calls, ['queued'])
+        self.assertIn(('docker', 'empty_tmpfs_deferred'), self.events)
+
+    def test_early_event_never_restarts_a_loaded_unknown_or_disabled_daemon(self):
+        for changes in ({'total': 1}, {'storage': None}, {'storage': True},
+                        {'mount': '390'}, {'disabled': {'docker.service'}},
+                        {'files': set()}, {'baseline_ids': None}, {'api_ids': ORIGINAL_IDS},
+                        {'load_pool_condition': lambda: False}):
+            with self.subTest(changes=changes):
+                nas = FakeNas()
+                nas.mount = None
+                nas.load_pool_condition = lambda: True
+                nas.queue_docker_restart = lambda: self.fail('unexpected Docker restart')
+                vars(nas).update(changes)
+                M['early_docker'](nas, '1234', set(PLUGINS), self.fail, lambda *e: None, lambda _: False)
+
+    def test_empty_daemon_changed_during_reload_is_not_interrupted(self):
+        self.nas.mount = None
+        def reload_condition():
+            self.nas.total = 1
+            return True
+        self.nas.load_pool_condition = reload_condition
+        M['early_docker'](self.nas, '1234', set(PLUGINS), self.fail, lambda *e: None, lambda _: False)
+
     def test_storage_event_fixes_empty_tmpfs_docker_before_dependent_plugins(self):
         self.run_pass()
         self.assertEqual(self.nas.calls, [
@@ -823,6 +890,30 @@ class DockerIdentityTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == 'nt', 'installer uses Linux file ownership and modes')
 class InstallTests(unittest.TestCase):
+    def test_docker_wait_is_explicit_and_preserves_existing_drop_ins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dest = base / 'startup'
+            event = base / 'pool-event'
+            drop = base / 'docker.service.d' / '50-minas-pool.conf'
+            drop.parent.mkdir()
+            previous = drop.with_name('wait-pool.conf')
+            previous.write_text('[Unit]\nAfter=nas.service\n')
+            glob = I['install'].__globals__
+            with patch.dict(glob, {'ROOT': dest, 'EVENT': event, 'DOCKER_WAIT': drop,
+                                   'DOCKER_EVENT': base / 'docker-event',
+                                   'secure_dir': lambda p, **opts: p.mkdir(exist_ok=True) if opts.get('create') else None}):
+                I['install']('1234', list(PLUGINS), False, ROOT / 'reconcile.py')
+                self.assertFalse(drop.exists())
+                self.assertFalse((base / 'docker-event').exists())
+                # Use a fresh destination: the test account does not own files as root.
+                glob['ROOT'] = base / 'startup-with-docker'
+                I['install']('1234', list(PLUGINS), True, ROOT / 'reconcile.py', docker_wait=True)
+                self.assertIn('ExecCondition=/usr/bin/python3 -I -B ', drop.read_text())
+                self.assertIn('reconcile.py --wait-docker-pool', drop.read_text())
+                self.assertIn('--source docker', (base / 'docker-event').read_text())
+                self.assertEqual(previous.read_text(), '[Unit]\nAfter=nas.service\n')
+
     @unittest.skipUnless(getattr(os, 'geteuid', lambda: -1)() == 0, 'requires a distinct Linux account')
     def test_preflight_reads_boot_helper_with_plugin_credentials_without_running_it(self):
         boot = runpy.run_path(str(ROOT / 'boot_registration.py'))

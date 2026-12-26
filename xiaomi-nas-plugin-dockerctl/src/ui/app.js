@@ -74,8 +74,59 @@ $("modal-x").addEventListener("click",closeModal);
 $("modal-close").addEventListener("click",closeModal);
 
 // ==================== OVERVIEW ====================
+var refreshId=0;
+var dockerConnected=null;
+function loadDockerInfo(){
+  var requestId=refreshId;
+  dockerConnected=null;
+  $("docker-ver").textContent="连接中…";
+  fetchJSON(apiUrl("info")).then(function(data){
+    if(requestId!==refreshId)return;
+    var version=(data.docker&&data.docker.Server&&data.docker.Server.Version)||
+      (data.info&&data.info.ServerVersion);
+    dockerConnected=data.docker_connected===true||!!version;
+    if(dockerConnected){
+      $("docker-ver").textContent=version?"Docker "+version:"Docker 已连接";
+    }else{
+      $("docker-ver").textContent="Docker 未连接";
+    }
+  },function(){
+    if(requestId!==refreshId)return;
+    dockerConnected=false;
+    $("docker-ver").textContent="后端未连接";
+  });
+}
+function loadDockerData(endpoint,render){
+  var requestId=refreshId;
+  fetchJSON(apiUrl(endpoint)).then(function(data){
+    if(requestId!==refreshId)return;
+    // Recheck the daemon when a later tab query disagrees with the last status.
+    var succeeded=!data.error;
+    if(dockerConnected!==null&&dockerConnected!==succeeded)loadDockerInfo();
+    if(succeeded)render(data);
+    else render(null,"Docker 查询失败");
+  },function(){
+    if(requestId!==refreshId)return;
+    if(dockerConnected===true)loadDockerInfo();
+    render(null,"无法连接后端");
+  });
+}
+function loadDockerList(endpoint,id,render){
+  loadDockerData(endpoint,function(data,error){
+    if(error)$(id).innerHTML='<div class="empty">'+esc(error)+'</div>';
+    render(data?data.items||[]:null);
+  });
+}
 function loadOverview(){
-  fetchJSON(apiUrl("overview")).then(function(d){
+  loadDockerData("overview",function(d,error){
+    if(error){
+      ["stat-running","stat-total","stat-images","stat-volumes"].forEach(function(id){
+        $(id).textContent="-";
+      });
+      $("state-bars").textContent=error;
+      $("overview-running").textContent=error;
+      return;
+    }
     $("stat-running").textContent=d.containers_running!=null?d.containers_running:"-";
     $("stat-total").textContent=d.containers_total!=null?d.containers_total:"-";
     $("stat-images").textContent=d.images!=null?d.images:"-";
@@ -96,8 +147,9 @@ function loadOverview(){
         '<span class="cnt">'+r[3]+"</span></div>";
     }).join("");
 
-    fetchJSON(apiUrl("containers")).then(function(c){
-      var items=(c.items||[]).filter(function(x){
+    loadDockerList("containers","overview-running",function(containers){
+      if(!containers)return;
+      var items=containers.filter(function(x){
         return (x.State||"").toLowerCase()==="running";
       }).slice(0,8);
       var box=$("overview-running");
@@ -113,22 +165,24 @@ function loadOverview(){
           openContainerDetail(el.getAttribute("data-id"),el.getAttribute("data-name"));
         });
       });
-    }).catch(function(){});
-  }).catch(function(){toast("无法连接后端");});
+    });
+  });
 }
 
 // ==================== CONTAINERS ====================
 var allContainers=[];
 function loadContainers(){
   var showAll=$("chk-all").checked?"1":"0";
-  fetchJSON(apiUrl("containers?all="+showAll)).then(function(d){
-    allContainers=d.items||[];
+  loadDockerList("containers?all="+showAll,"container-list",function(items){
+    allContainers=items;
     renderContainers();
-  }).catch(function(){
-    $("container-list").innerHTML='<div class="empty"><div class="icon">⚠️</div>加载失败</div>';
   });
 }
+function canStop(state){
+  return state==="running"||state==="paused"||state==="restarting";
+}
 function renderContainers(){
+  if(!allContainers)return;
   var kw=($("search-box").value||"").toLowerCase();
   var items=allContainers.filter(function(x){
     if(!kw)return true;
@@ -142,7 +196,7 @@ function renderContainers(){
     var state=(x.State||"").toLowerCase()||"other";
     var stCls="status-"+(["running","exited","paused"].indexOf(state)>=0?state:"other");
     var dotCls="dot-"+(["running","exited","paused"].indexOf(state)>=0?state:"other");
-    return '<div class="c-card" data-id="'+esc(x.ID)+'" data-name="'+esc(x.Names)+'">'+
+    return '<div class="c-card" data-id="'+esc(x.ID)+'" data-name="'+esc(x.Names)+'" data-state="'+esc(state)+'">'+
       '<div class="row1"><span class="'+dotCls+'"></span><span class="cname">'+esc(x.Names)+"</span></div>"+
       '<div class="cimg">'+esc(x.Image)+"</div>"+
       '<div class="meta">'+
@@ -153,7 +207,7 @@ function renderContainers(){
       '<div class="actions">'+
       (state==="exited"||state==="created"?'<button class="btn btn-sm btn-success" data-act="start">启动</button>':"")+
       (state==="paused"?'<button class="btn btn-sm btn-success" data-act="unpause">恢复</button>':"")+
-      (state==="running"?'<button class="btn btn-sm btn-warn" data-act="stop">停止</button>':"")+
+      (canStop(state)?'<button class="btn btn-sm btn-warn" data-act="stop">停止</button>':"")+
       (state==="running"?'<button class="btn btn-sm btn-primary" data-act="restart">重启</button>':"")+
       (state==="running"?'<button class="btn btn-sm btn-warn" data-act="pause">暂停</button>':"")+
       '<button class="btn btn-sm btn-ghost" data-act="logs">日志</button>'+
@@ -172,48 +226,42 @@ function renderContainers(){
         var id=card.getAttribute("data-id");
         var name=card.getAttribute("data-name");
         if(act==="logs"){showLogs(id,name);return;}
-        // remove 二次确认统一放在 doAction（避免弹两次框）
+        if(act==="remove"){confirmRemoveContainer(id,name||id,card.getAttribute("data-state"));return;}
         doAction(id,act);
       });
     });
   });
 }
-function doAction(id,act){
-  if(act==="remove"){
-    var card=document.querySelector('.c-card[data-id="'+id+'"]');
-    var name=card?(card.getAttribute("data-name")||id):id;
-    var state=card?(card.querySelector(".chip.status-running,.chip.status-exited,.chip.status-paused")||{}).textContent||"":"";
-    var isRunning=state.trim()==="running";
-    if(isRunning){
-      if(!confirm("容器 "+name+" 正在运行。确定强制删除？（取消则先停止再删除）")){
-        toast("正在停止…");
-        fetchJSON(apiUrl("containers/"+encodeURIComponent(id)+"/stop"),{method:"POST"}).then(function(){
-          return fetchJSON(apiUrl("containers/"+encodeURIComponent(id)+"/remove"),{
-            method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({force:false})
-          });
-        }).then(function(d){
-          if(d.ok){toast("已停止并删除");loadContainers();loadOverview();}
-          else toast("删除失败: "+(d.error||""));
-        }).catch(function(){toast("请求失败");});
-        return;
-      }
-      fetchJSON(apiUrl("containers/"+encodeURIComponent(id)+"/remove"),{
-        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({force:true})
-      }).then(function(d){
-        if(d.ok){toast("已强制删除");loadContainers();loadOverview();}
-        else toast("删除失败: "+(d.error||""));
-      }).catch(function(){toast("请求失败");});
-      return;
-    }
-    if(!confirm("确认删除容器 "+name+"？此操作不可恢复。"))return;
-    fetchJSON(apiUrl("containers/"+encodeURIComponent(id)+"/remove"),{
-      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({force:false})
+function confirmRemoveContainer(id,name,state){
+  var path="containers/"+encodeURIComponent(id);
+  function remove(force){
+    fetchJSON(apiUrl(path+"/remove"),{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({force:force})
     }).then(function(d){
-      if(d.ok){toast("已删除");loadContainers();loadOverview();}
-      else toast("删除失败: "+(d.error||""));
+      toast(d.ok?"已删除":"删除失败: "+(d.error||""));
+      loadContainers();loadOverview();
     }).catch(function(){toast("请求失败");});
+  }
+  if(!canStop(state)){
+    if(confirm("确认删除容器 "+name+"？此操作不可恢复。"))remove(false);
     return;
   }
+  openModal("删除容器","容器 "+esc(name)+" 尚未停止。删除后无法恢复。",
+    '<button class="btn btn-sm btn-ghost" id="btn-remove-cancel">取消</button>'+
+    '<button class="btn btn-sm btn-warn" id="btn-remove-stop">先停止再删除</button>'+
+    '<button class="btn btn-sm btn-danger" id="btn-remove-force">强制删除</button>');
+  $("btn-remove-cancel").onclick=closeModal;
+  $("btn-remove-force").onclick=function(){closeModal();remove(true);};
+  $("btn-remove-stop").onclick=function(){
+    closeModal();
+    toast("正在停止…");
+    fetchJSON(apiUrl(path+"/stop"),{method:"POST"}).then(function(d){
+      if(!d.ok){toast("停止失败，未删除容器："+(d.error||"未知错误"));return;}
+      remove(false);
+    }).catch(function(){toast("停止请求失败，未删除容器");});
+  };
+}
+function doAction(id,act){
   toast("执行中…");
   fetchJSON(apiUrl("containers/"+encodeURIComponent(id)+"/"+act),{method:"POST"}).then(function(d){
     if(d.ok){toast("操作成功");loadContainers();loadOverview();}
@@ -331,14 +379,13 @@ function fmtPullTime(ts){
   return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes());
 }
 function loadImages(){
-  fetchJSON(apiUrl("images")).then(function(d){
-    allImages=d.items||[];
+  loadDockerList("images","image-list",function(items){
+    allImages=items;
     renderImages();
-  }).catch(function(){
-    $("image-list").innerHTML='<div class="empty"><div class="icon">⚠️</div>加载失败</div>';
   });
 }
 function renderImages(){
+  if(!allImages)return;
   var kw=($("search-img").value||"").toLowerCase();
   var items=allImages.filter(function(x){
     if(!kw)return true;
@@ -392,10 +439,11 @@ function renderImages(){
           toast("已填入镜像: "+img);
           return;
         }
-        if(img.indexOf("<none>")>=0){toast("无标签镜像请用 ID 删除");return;}
+        if(img.indexOf("<none>")>=0)img=card.getAttribute("data-id");
+        if(!img){toast("没有可用的镜像 ID");return;}
         if(!confirm("确认删除镜像 "+img+"？"))return;
-        fetchJSON(apiUrl("images/"+encodeURIComponent(img)+"/remove"),{
-          method:"POST",headers:{"Content-Type":"application/json"},body:"{}"
+        fetchJSON(apiUrl("images/remove"),{
+          method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({image:img})
         }).then(function(d){
           if(d.ok){toast("已删除");loadImages();loadOverview();}
           else toast("删除失败: "+(d.error||""));
@@ -832,14 +880,13 @@ document.querySelectorAll(".tab").forEach(function(btn){
 // ==================== VOLUMES ====================
 var allVolumes=[];
 function loadVolumes(){
-  fetchJSON(apiUrl("volumes")).then(function(d){
-    allVolumes=d.items||[];
+  loadDockerList("volumes","volume-list",function(items){
+    allVolumes=items;
     renderVolumes();
-  }).catch(function(){
-    $("volume-list").innerHTML='<div class="empty"><div class="icon">⚠️</div>加载失败</div>';
   });
 }
 function renderVolumes(){
+  if(!allVolumes)return;
   var kw=($("search-vol").value||"").toLowerCase();
   var items=allVolumes.filter(function(x){
     if(!kw)return true;
@@ -897,14 +944,13 @@ $("btn-create-vol").addEventListener("click",function(){
 // ==================== NETWORKS ====================
 var allNetworks=[];
 function loadNetworks(){
-  fetchJSON(apiUrl("networks")).then(function(d){
-    allNetworks=d.items||[];
+  loadDockerList("networks","network-list",function(items){
+    allNetworks=items;
     renderNetworks();
-  }).catch(function(){
-    $("network-list").innerHTML='<div class="empty"><div class="icon">⚠️</div>加载失败</div>';
   });
 }
 function renderNetworks(){
+  if(!allNetworks)return;
   var kw=($("search-net").value||"").toLowerCase();
   var items=allNetworks.filter(function(x){
     if(!kw)return true;
@@ -987,8 +1033,9 @@ $("search-vol").addEventListener("input",renderVolumes);
 $("search-net").addEventListener("input",renderNetworks);
 $("chk-all").addEventListener("change",loadContainers);
 $("btn-refresh").addEventListener("click",function(){
+  refreshId++;
+  loadDockerInfo();
   loadOverview();loadContainers();loadImages();loadVolumes();loadNetworks();
-  toast("已刷新");
 });
 
 // ==================== INIT ====================
@@ -1000,13 +1047,7 @@ fetchJSON(apiUrl("images/pull/status")).then(function(d){
   }
 }).catch(function(){});
 
-fetchJSON(apiUrl("info")).then(function(d){
-  var v=d.docker&&(d.docker.Server&&d.docker.Server.Version);
-  $("docker-ver").textContent=v?"Docker "+v:"Docker 已连接";
-}).catch(function(){
-  $("docker-ver").textContent="后端未连接";
-});
-
+loadDockerInfo();
 loadOverview();
 loadContainers();
 

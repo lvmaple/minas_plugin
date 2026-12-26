@@ -7,24 +7,55 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+import weakref
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, urlsplit, parse_qs, unquote
 
 PORT = int(os.environ.get("PLUG_PORT", "9302"))
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 DOCKER_BIN = os.environ.get("DOCKER_BIN", "/data/docker/docker")
+DOCKER_HUB_KEY = "https://index.docker.io/v1/"
 SKOPEO_BIN = os.environ.get("SKOPEO_BIN", "skopeo")
 TIMEOUT = 12
 COMPOSE_DIR = os.environ.get("COMPOSE_DIR", "/data/backup/plugins/dockerctl/compose")
+_COMPOSE_LOCKS = weakref.WeakValueDictionary()
+_COMPOSE_LOCKS_GUARD = threading.Lock()
 
 
-def run_docker(args, timeout=TIMEOUT):
+def _compose_lock(name):
+    # A failed update must finish restoring its YAML before another action uses it.
+    with _COMPOSE_LOCKS_GUARD:
+        return _COMPOSE_LOCKS.setdefault(name, threading.Lock())
+
+
+def _compose_up(name, yml_path):
+    args = ["-p", name, "-f", yml_path, "up", "-d"]
+    result = run_docker(["compose", *args], timeout=120)
+    if result[0] == 0:
+        return result
+    try:
+        standalone = subprocess.run(["docker-compose", *args], capture_output=True,
+                                    text=True, errors="replace", timeout=120)
+        return standalone.returncode, standalone.stdout, standalone.stderr
+    except FileNotFoundError:
+        return result  # Keep the original Docker error.
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "", str(exc)
+
+
+def run_docker(args, timeout=TIMEOUT, *, merge_stderr=False):
     cmd = [DOCKER_BIN] + args
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
+        # docker logs forwards both container streams. Merge them as they arrive.
+        stderr = subprocess.STDOUT if merge_stderr else subprocess.PIPE
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=stderr,
+                           text=True, errors="replace", timeout=timeout)
+        if r.returncode and merge_stderr:
+            return r.returncode, "", r.stdout
+        return r.returncode, r.stdout, r.stderr or ""
     except subprocess.TimeoutExpired:
         return 1, "", "timeout"
     except FileNotFoundError:
@@ -49,7 +80,8 @@ def run_docker_input(args, data, timeout=30):
 
 def list_registry_auths():
     """Registry server names the docker engine has credentials for (never the credentials)."""
-    cfg_path = os.path.join(os.path.expanduser("~"), ".docker", "config.json")
+    cfg_dir = os.environ.get("DOCKER_CONFIG") or os.path.join(os.path.expanduser("~"), ".docker")
+    cfg_path = os.path.join(cfg_dir, "config.json")
     names = set()
     try:
         with open(cfg_path, encoding="utf-8") as f:
@@ -62,6 +94,8 @@ def list_registry_auths():
 
 
 def safe_registry(host):
+    if host == DOCKER_HUB_KEY:
+        return True
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,253}(:\d{1,5})?", host or ""))
 
 
@@ -441,7 +475,10 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
 
         if path in ("/", "/api/health"):
-            self._json({"ok": True, "service": "dockerctl", "ts": int(time.time())})
+            # Installation checks HTTP liveness before Docker necessarily finishes starting.
+            code, _, _ = run_docker(["version", "--format", "{{.Server.Version}}"], timeout=1)
+            self._json({"ok": True, "service": "dockerctl", "ts": int(time.time()),
+                        "docker_connected": code == 0})
             return
 
         # --- system info ---
@@ -460,7 +497,7 @@ class Handler(BaseHTTPRequestHandler):
             if show_all:
                 args.insert(1, "-a")
             code, out, err = run_docker(args, timeout=15)
-            self._json({"items": parse_json_list(out), "error": err if code else ""})
+            self._json({"items": parse_json_list(out), "error": (err or "容器查询失败") if code else ""})
             return
 
         m = re.fullmatch(r"/api/containers/([^/]+)/logs", path)
@@ -471,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
             tail = q.get("tail", ["200"])[0]
             if not tail.isdigit():
                 tail = "200"
-            code, out, err = run_docker(["logs", "--tail", tail, cid], timeout=20)
+            code, out, err = run_docker(["logs", "--tail", tail, cid], timeout=20, merge_stderr=True)
             self._json({"logs": out, "error": err if code else ""})
             return
 
@@ -508,7 +545,7 @@ class Handler(BaseHTTPRequestHandler):
         # --- images ---
         if path == "/api/images":
             code, out, err = run_docker(["images", "--no-trunc", "--format", "{{json .}}"], timeout=15)
-            self._json({"items": _attach_pull_times(parse_json_list(out)), "error": err if code else ""})
+            self._json({"items": _attach_pull_times(parse_json_list(out)), "error": (err or "镜像查询失败") if code else ""})
             return
 
         if path == "/api/images/pull":
@@ -536,7 +573,7 @@ class Handler(BaseHTTPRequestHandler):
         # --- volumes ---
         if path == "/api/volumes":
             code, out, err = run_docker(["volume", "ls", "--format", "{{json .}}"], timeout=10)
-            self._json({"items": parse_json_list(out), "error": err if code else ""})
+            self._json({"items": parse_json_list(out), "error": (err or "存储卷查询失败") if code else ""})
             return
 
         m = re.fullmatch(r"/api/volumes/([^/]+)", path)
@@ -557,7 +594,7 @@ class Handler(BaseHTTPRequestHandler):
         # --- networks ---
         if path == "/api/networks":
             code, out, err = run_docker(["network", "ls", "--format", "{{json .}}"], timeout=10)
-            self._json({"items": parse_json_list(out), "error": err if code else ""})
+            self._json({"items": parse_json_list(out), "error": (err or "网络查询失败") if code else ""})
             return
 
         m = re.fullmatch(r"/api/networks/([^/]+)", path)
@@ -733,16 +770,20 @@ class Handler(BaseHTTPRequestHandler):
             server = (body.get("server") or "").strip()
             if not server or not safe_registry(server):
                 self._json({"error": "invalid registry"}, 400); return
+            # Docker 20.10 stores the Hub login under its full /v1/ URL.
+            if server == "docker.io" and DOCKER_HUB_KEY in list_registry_auths():
+                server = DOCKER_HUB_KEY
             code, out, err = run_docker(["logout", server], timeout=15)
             log_op("仓库退出", server, code == 0, err if code else "")
             self._json({"ok": code == 0, "output": out, "error": err if code else ""})
             return
 
-        # --- image remove ---
+        # Use the JSON body for namespaced references: nginx decodes %2F
+        # before forwarding the URI. Keep the old path for existing clients.
         m = re.fullmatch(r"/api/images/([^/]+)/remove", path)
-        if m:
-            img = unquote(m.group(1))
-            if not safe_id(img):
+        if path == "/api/images/remove" or m:
+            img = unquote(m.group(1)) if m else body.get("image")
+            if not isinstance(img, str) or not safe_id(img):
                 self._json({"error": "invalid image"}, 400); return
             force = bool(body.get("force"))
             args = ["rmi"] + (["-f"] if force else []) + [img]
@@ -821,14 +862,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "invalid project"}, 400); return
             proj_dir = os.path.join(COMPOSE_DIR, proj)
             yml_path = os.path.join(proj_dir, "docker-compose.yml")
-            if not os.path.isfile(yml_path):
-                self._json({"error": "project not found"}, 404); return
-            if action == "down":
-                code, out, err = run_docker(["compose", "-p", proj, "-f", yml_path, "down"], timeout=60)
-            else:
-                # remove project dir only if down succeeds
-                code, out, err = run_docker(["compose", "-p", proj, "-f", yml_path, "down", "--remove-orphans"], timeout=60)
-                if code == 0:
+            with _compose_lock(proj):
+                if not os.path.isfile(yml_path):
+                    self._json({"error": "project not found"}, 404); return
+                args = ["compose", "-p", proj, "-f", yml_path, "down"]
+                if action == "remove":
+                    args.append("--remove-orphans")
+                code, out, err = run_docker(args, timeout=60)
+                if action == "remove" and code == 0:
                     shutil.rmtree(proj_dir, ignore_errors=True)
             log_op("Compose " + action, proj, code == 0, err if code else "")
             self._json({"ok": code == 0, "output": out, "error": err if code else ""})
@@ -859,28 +900,35 @@ class Handler(BaseHTTPRequestHandler):
                 info = json.loads(out2)
             except Exception:
                 pass
-        return {"docker": ver, "info": info, "docker_bin": DOCKER_BIN}
+        # On the NAS, Docker 20.10 can exit 0 with only ClientInfo and
+        # ServerErrors. Require a server version from either command.
+        server_version = (ver.get("Server") or {}).get("Version") or info.get("ServerVersion")
+        return {"docker": ver, "info": info, "docker_bin": DOCKER_BIN,
+                "docker_connected": bool(server_version)}
 
     def _overview(self):
         code, out, err = run_docker(["ps", "-a", "--format", "{{.State}}"], timeout=12)
+        if code:
+            return {"containers_total": None, "containers_running": None, "states": {},
+                    "images": None, "volumes": None, "networks": None,
+                    "error": err or "Docker 容器查询失败"}
         states = {"running": 0, "exited": 0, "paused": 0, "created": 0, "restarting": 0, "other": 0}
         total = 0
-        if code == 0:
-            for line in out.splitlines():
-                s = line.strip().lower()
-                if not s:
-                    continue
-                total += 1
-                if s in states:
-                    states[s] += 1
-                else:
-                    states["other"] += 1
+        for line in out.splitlines():
+            s = line.strip().lower()
+            if not s:
+                continue
+            total += 1
+            if s in states:
+                states[s] += 1
+            else:
+                states["other"] += 1
         code2, out2, _ = run_docker(["images", "-q"], timeout=10)
-        images = len([x for x in out2.splitlines() if x.strip()]) if code2 == 0 else 0
+        images = len([x for x in out2.splitlines() if x.strip()]) if code2 == 0 else None
         code3, out3, _ = run_docker(["volume", "ls", "-q"], timeout=8)
-        volumes = len([x for x in out3.splitlines() if x.strip()]) if code3 == 0 else 0
+        volumes = len([x for x in out3.splitlines() if x.strip()]) if code3 == 0 else None
         code4, out4, _ = run_docker(["network", "ls", "-q"], timeout=8)
-        networks = len([x for x in out4.splitlines() if x.strip()]) if code4 == 0 else 0
+        networks = len([x for x in out4.splitlines() if x.strip()]) if code4 == 0 else None
         running = states.get("running", 0)
         return {
             "containers_total": total,
@@ -889,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             "volumes": volumes,
             "networks": networks,
             "states": states,
-            "error": err if code else "",
+            "error": "",
         }
 
     def _deploy_run(self, body):
@@ -911,27 +959,14 @@ class Handler(BaseHTTPRequestHandler):
         if not yaml_text.strip():
             self._json({"error": "compose YAML 不能为空"}, 400); return
 
-        os.makedirs(COMPOSE_DIR, exist_ok=True)
         proj_dir = os.path.join(COMPOSE_DIR, name)
-        os.makedirs(proj_dir, exist_ok=True)
         yml_path = os.path.join(proj_dir, "docker-compose.yml")
-        with open(yml_path, "w", encoding="utf-8") as f:
-            f.write(yaml_text)
-
-        # docker compose up
-        code, out, err = run_docker(["compose", "-p", name, "-f", yml_path, "up", "-d"], timeout=120)
-        if code != 0:
-            # fallback: standalone docker-compose binary
-            try:
-                r = subprocess.run(
-                    ["docker-compose", "-p", name, "-f", yml_path, "up", "-d"],
-                    capture_output=True, text=True, errors="replace", timeout=120
-                )
-                code, out, err = r.returncode, r.stdout, r.stderr
-            except FileNotFoundError:
-                pass  # keep original error
-            except Exception as e:
-                err = str(e)
+        try:
+            with _compose_lock(name):
+                os.makedirs(proj_dir, exist_ok=True)
+                code, out, err = self._apply_compose(name, yml_path, yaml_text)
+        except OSError as exc:
+            code, out, err = 1, "", str(exc)
 
         log_op("部署 Compose", name, code == 0, err if code else "")
         self._json({
@@ -941,6 +976,30 @@ class Handler(BaseHTTPRequestHandler):
             "output": out,
             "error": err if code else "",
         })
+
+    @staticmethod
+    def _apply_compose(name, yml_path, yaml_text):
+        # Compose records the file path in container labels. Keep using the
+        # project's canonical path and keep staging files outside its build context.
+        with tempfile.TemporaryDirectory(dir=COMPOSE_DIR) as staging:
+            candidate = os.path.join(staging, "candidate.yml")
+            previous = os.path.join(staging, "previous.yml")
+            with open(candidate, "w", encoding="utf-8") as stream:
+                stream.write(yaml_text)
+            updating = os.path.isfile(yml_path)
+            if updating:
+                shutil.copy2(yml_path, previous)
+            os.replace(candidate, yml_path)
+            code = 1
+            try:
+                code, out, err = _compose_up(name, yml_path)
+                return code, out, err
+            finally:
+                if code != 0:
+                    if updating:
+                        os.replace(previous, yml_path)
+                    else:
+                        os.remove(yml_path)
 
     def _list_compose(self):
         if not os.path.isdir(COMPOSE_DIR):

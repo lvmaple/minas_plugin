@@ -30,9 +30,10 @@
 | GET | `/api/containers/:id/stats` | 资源占用 |
 | POST | `/api/containers/:id/{start,stop,restart,pause,unpause,kill,remove}` | 容器操作 |
 | GET | `/api/images` | 镜像列表 |
-| GET | `/api/images/:id` | 镜像详情 |
+| GET | `/api/images/:id` | 按镜像 ID 查询详情 |
 | POST | `/api/images/pull` | 拉取镜像 |
-| POST | `/api/images/:id/remove` | 删除镜像 |
+| POST | `/api/images/remove` | 请求体传 `{"image":"org/app:v1"}`，悬空镜像传镜像 ID |
+| POST | `/api/images/:id/remove` | 兼容原有客户端，带斜杠的镜像名请使用上面的接口 |
 | **POST** | **`/api/deploy/run`** | **部署容器（表单模式）** |
 | **POST** | **`/api/deploy/compose`** | **部署 Compose 项目** |
 | GET | `/api/volumes` | 存储卷列表 |
@@ -139,7 +140,7 @@ location ~ ^/plugin/u?<NAS_UID>/dockerctl/api/ {
 | 项目 | 说明 |
 |------|------|
 | Docker CLI | `/data/docker/docker`（`DOCKER_BIN` 可覆盖） |
-| Compose 目录 | `/tmp/dockerctl/compose/` |
+| Compose 目录 | `/data/backup/plugins/dockerctl/compose/` |
 | 端口 | 9302 |
 | 桌面端 | `apiUrl()` 自动剥盘符前缀 |
 | 滚动 | `#scroll-wrap` 内层滚动（Electron 兼容） |
@@ -148,11 +149,21 @@ location ~ ^/plugin/u?<NAS_UID>/dockerctl/api/ {
 
 ## 卸载
 
+手动卸载时，用管理员身份执行以下步骤，先将 `<NAS_UID>` 替换为插件所属用户的数字 UID。两个卸载钩子会写入持久标记，停止并移除 `dockerctl.service` 和 `dockerctl-restore.service`。如果钩子报错，请先解决停服或权限问题，再删除插件目录。
+
 ```bash
-/home/u<NAS_UID>/plugin/dockerctl/scripts/control preuninstall
-/home/u<NAS_UID>/plugin/dockerctl/scripts/control postuninstall
-rm -rf /home/u<NAS_UID>/plugin/dockerctl
-rm -f /data/plugin/www/u<NAS_UID>/dockerctl
-rm -f /data/plugin/www/icon/dockerctl.icon
-# 从 .list 移除 dockerctl 条目
+(
+  set -e
+  uid='<NAS_UID>'
+  case "$uid" in ''|*[!0-9]*) echo '请填写数字 UID' >&2; exit 1 ;; esac
+  plugin="/home/u$uid/plugin/dockerctl"
+  "$plugin/scripts/control" preuninstall
+  "$plugin/scripts/control" postuninstall
+  test -d /data/backup/plugins/dockerctl/owner/inactive
+  rm -rf "$plugin"
+  rm -f "/data/plugin/www/u$uid/dockerctl"
+  rm -f /data/plugin/www/icon/dockerctl.icon
+)
 ```
+
+执行成功后，从 `/data/plugin/u<NAS_UID>.list` 移除 `dockerctl` 条目。保留 `/data/backup/plugins/dockerctl/` 中的停用标记和 Compose 项目。重新部署会清除标记并恢复开机启动。

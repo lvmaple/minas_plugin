@@ -85,9 +85,9 @@ function harness(options = {}) {
     setTimeout: (f, ms) => clock.set(f, ms), clearTimeout: id => clock.clear(id),
     setInterval: (f, ms) => clock.set(f, ms, ms), clearInterval: id => clock.clear(id) });
   vm.runInContext(source.slice(0, boot) + `
-    window.testHooks = { state, api, xhrPut, abortAllUploads, uploadViaNative, runUpload, runUploadActive, nativePick,
+    window.testHooks = { bind, state, api, xhrPut, abortAllUploads, uploadViaNative, runUpload, runUploadActive, nativePick,
       setPcFs: value => { _pcFs = value; },
-      readResume, renderJobs, doScan, openBackup, resumeBackup, onPicked, traverseEntry, initDropzone,
+      readResume, renderJobs, openJobModal, doScan, openBackup, resumeBackup, onPicked, traverseEntry, initDropzone,
       prepareNativeDirectories: typeof prepareNativeDirectories === 'function' ? prepareNativeDirectories : null,
       waitNativeUpload: typeof waitNativeUpload === 'function' ? waitNativeUpload : null,
       transfers: typeof _nativeTransfers === 'undefined' ? null : _nativeTransfers };
@@ -100,6 +100,21 @@ function harness(options = {}) {
 
 const job = { id: '1234abcd', destination: '/nas/pool0/u123/data/backup' };
 const entry = { abs: 'D:\\docs\\a.txt', size: 5, mtime: 1000 };
+
+test('new jobs suggest an unused destination and editing keeps the existing one', () => {
+  const h = harness();
+  h.openJobModal(null);
+  const input = h.nodes.get('fJobSub');
+  assert.equal(input.value, 'pcbackup/');
+  h.state.jobs = [
+    { ...job, dest_sub: 'pcbackup', destination: '/nas/pool0/u123/data/pcbackup' },
+    { id: 'other', destination: '/nas/pool0/u123/data/pcbackup-2' }
+  ];
+  h.openJobModal(null);
+  assert.equal(input.value, 'pcbackup-3/');
+  h.openJobModal(h.state.jobs[0]);
+  assert.equal(input.value, 'pcbackup');
+});
 
 function selectionHarness(options = {}) {
   return harness({ ...options, fetch: (url, opt, response) => {
@@ -1111,6 +1126,58 @@ function completedPlan(h) {
   Object.assign(h.state, { job, resumeRunId: 'saved-run', plan: { generation, upload: [], deleted: [],
     previous_uploaded: 50000, previous_bytes: 50000, upload_bytes: 0, skipped: 0 } });
 }
+
+test('interrupted finish shows the result and rechecks the checkpoint before retry', async () => {
+  const fresh = browserResumeInfo();
+  fresh.run_id = 'saved-run';
+  const h = harness({ fetch: (url, opt, response) => {
+    if (url.endsWith('/finish')) return Promise.resolve(response({ code: 0,
+      data: { phase: 'done', result: { status: 'partial' } } }));
+    if (url.endsWith('/jobs')) return Promise.resolve(response({ code: 0,
+      data: [{ ...job, resume_available: true }] }));
+    if (url.includes('/resume?')) return Promise.resolve(response({ code: 0,
+      data: { phase: 'done', result: fresh } }));
+  } });
+  h.bind();
+  completedPlan(h);
+  h.runUploadActive(); await flush();
+  assert.equal(h.state.running, false);
+  assert.equal(h.nodes.get('stepDone').hidden, false);
+  assert.equal(h.nodes.get('doneTag').textContent, '异常中断');
+  assert.match(h.nodes.get('doneFailed').textContent, /未完成文件/);
+  assert.equal(h.nodes.get('btnRun').disabled, false);
+  assert.ok(h.requests.some(r => r.url.endsWith('/jobs')));
+  h.nodes.get('btnRun').onclick(); await flush();
+  assert.equal(h.state.resumeInfo.files.length, 1);
+  assert.equal(h.nodes.get('btnResume').disabled, false);
+  assert.equal(h.nodes.get('stepResume').hidden, false);
+  assert.equal(h.requests.filter(r => r.url.endsWith('/finish')).length, 1);
+  assert.equal(h.xhrs.length, 0);
+});
+
+test('retry stays available offline and rejoins a pending finish when online', async () => {
+  let online = false;
+  const pending = 'c'.repeat(32);
+  const h = harness({ fetch: (url, opt, response) => {
+    if (!online) return Promise.reject(new Error('offline'));
+    if (url.endsWith('/jobs')) return Promise.resolve(response({ code: 0,
+      data: [{ ...job, resume_available: true, finish_pending: pending }] }));
+    if (url.endsWith('/finish-status?request_id=' + pending)) return Promise.resolve(response({ code: 0,
+      data: { phase: 'done', result: { status: 'ok' } } }));
+  } });
+  h.bind();
+  completedPlan(h);
+  h.runUploadActive(); await flush();
+  for (let i = 0; i < 3; i++) { h.clock.tick(1000); await flush(); }
+  assert.equal(h.nodes.get('stepDone').hidden, false);
+  h.nodes.get('btnDoneAgain').events.click(); await flush();
+  assert.equal(h.nodes.get('stepDone').hidden, false);
+  online = true;
+  h.nodes.get('btnDoneAgain').events.click(); await flush();
+  assert.match(h.nodes.get('resumeSummary').textContent, /已完成/);
+  assert.equal(h.requests.filter(r => r.url.endsWith('/finish')).length, 3);
+  assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 0);
+});
 
 test('50000-file finish survives intermittent network failures between healthy replies', async () => {
   let calls = 0;
