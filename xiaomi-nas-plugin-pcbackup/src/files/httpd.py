@@ -39,7 +39,7 @@ JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 JOBS_FILE = os.path.join(DATA_DIR, "jobs.json")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
 RESUME_FILENAME = "pending-run.json"
-_RESUME_ID_CACHE = {}             # jid -> (checkpoint stamp, run_id); never keep the file list
+_RESUME_ID_CACHE = {}             # jid -> (checkpoint stamp, run_id, generation); never keep the file list
 
 PLUG_USER = os.environ.get("PLUG_USER", "")
 # 用户在 App「我的数据」里对应的根目录（任务只需填这下面的子目录）
@@ -655,12 +655,14 @@ def _resume_stamp(job):
     return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _remember_resume_id(job, record):
+def _remember_resume_id(job, record, stamp=None):
     """Caller holds the job lock; cache only the identity of an installed plan."""
-    _RESUME_ID_CACHE[job["id"]] = (_resume_stamp(job), record["run_id"] if record else "")
+    identity = (record["run_id"], record.get("generation")) if record else ("", None)
+    _RESUME_ID_CACHE[job["id"]] = (stamp or _resume_stamp(job), *identity)
+    return identity
 
 
-def _resume_run_id(job):
+def _resume_identity(job):
     """O(1) hot path. A cold start/replaced checkpoint is decoded at most once.
 
     The stamp also detects atomic replacement or removal outside our lifecycle
@@ -670,7 +672,7 @@ def _resume_run_id(job):
     stamp = _resume_stamp(job)
     cached = _RESUME_ID_CACHE.get(job["id"])
     if cached is not None and cached[0] == stamp:
-        return cached[1]
+        return cached[1:]
     record = load_resume(job) if stamp[1] is not None else None
     if _resume_stamp(job) != stamp:
         raise OSError("续传记录正在变化，请重试")
@@ -678,9 +680,27 @@ def _resume_run_id(job):
         # A transient read/decode failure must not poison this stamp with an
         # empty ID and reject every later request until the file changes.
         raise OSError("无法读取续传记录，请重试")
-    run_id = record["run_id"] if record else ""
-    _RESUME_ID_CACHE[job["id"]] = (stamp, run_id)
-    return run_id
+    return _remember_resume_id(job, record, stamp)
+
+
+def _resume_is_current(job, generation):
+    # Only a known mismatch allows a fresh scan without explicit replacement.
+    # Listing tasks must never create a generation or revoke a legacy plan.
+    if generation is None:
+        return True
+    current = _load_json(_generation_path(job), None)
+    return not current or current == generation
+
+
+def _resume_available(job):
+    if not os.path.isfile(resume_path(job)):
+        return False
+    try:
+        _, generation = _resume_identity(job)
+        return _resume_is_current(job, generation)
+    except (OSError, KeyError):
+        # Leave the existing retry / explicit rescan flow available for unreadable plans.
+        return True
 
 
 def _bind_legacy_resume(job, record, generation):
@@ -1159,8 +1179,11 @@ def _match_excludes(rel, patterns):
         if p.endswith("/"):
             if p[:-1] in dirs:
                 return True
-        elif fnmatch.fnmatch(base, p) or fnmatch.fnmatch(rel, p):
-            return True
+        else:
+            # 前端仅把 * 和 ? 当通配符。转义左方括号，避免 fnmatch 把 [abc] 当字符集。
+            pattern = p.replace("[", "[[]")
+            if fnmatch.fnmatchcase(base, pattern) or fnmatch.fnmatchcase(rel, pattern):
+                return True
     return False
 
 
@@ -1197,7 +1220,8 @@ def build_plan_gates(job, body):
         return None, None, (409, {
             "reason": "folder_mismatch",
             "message": "上次备份的目录是「%s」，本次是「%s」，确认切换吗？"
-                       "切换后将从零重建清单（旧备份文件保留，不会被标记删除）" % (prev_folder, folder),
+                       "切换后将重建清单。相同相对路径的文件可能被覆盖，其他旧文件不会被标记删除。"
+                       "如需完整保留原备份，请使用新的目标目录。" % (prev_folder, folder),
         }), folder, False
     if folder_switch:
         manifest = manifest_reset(job, folder)
@@ -1310,7 +1334,7 @@ def build_plan(job, body):
                 return 409, {"reason": "resume_corrupt",
                              "message": "上次续传记录已损坏或格式不兼容，无法继续原计划。是否重新扫描？已有备份文件和未完成分块会保留。"}
             old_run, corrupt_resume = None, True
-        if old_run and not body.get("replace_resume"):
+        if old_run and not body.get("replace_resume") and _resume_is_current(job, old_run.get("generation")):
             return 409, {"reason": "resume_pending", "message": "有未完成备份，请选择继续或重新扫描"}
         incoming, manifest, err, folder, prune = build_plan_gates(job, body)
         if err is not None:
@@ -1600,15 +1624,19 @@ def _committed_file_matches(job, rel, size, mtime):
                 and entry.get("m") == mtime and dest and _file_matches(dest, size, mtime))
 
 
+def _generation_path(job):
+    return os.path.join(job_dir(job["id"]), "native-generation.json")
+
+
 def _rotate_native_generation(job):
-    _save_json(os.path.join(job_dir(job["id"]), "native-generation.json"), uuid.uuid4().hex)
+    _save_json(_generation_path(job), uuid.uuid4().hex)
     _RESUME_ID_CACHE.pop(job["id"], None)
 
 
 def _native_generation(job):
     """Small persistent request fence; never read the full pending plan."""
     with _job_lock(job["id"]):
-        path = os.path.join(job_dir(job["id"]), "native-generation.json")
+        path = _generation_path(job)
         generation = _load_json(path, None)
         if not generation:
             _rotate_native_generation(job)
@@ -1618,7 +1646,7 @@ def _native_generation(job):
 
 def _native_context(job):
     with _job_lock(job["id"]):
-        return {"generation": _native_generation(job), "run_id": _resume_run_id(job)}
+        return {"generation": _native_generation(job), "run_id": _resume_identity(job)[0]}
 
 
 def _published_identity(st):
@@ -2198,7 +2226,8 @@ def job_summary(job):
             "pc_path": job.get("pc_path", ""),
             "files": len(files), "bytes": total_bytes,
             "last_run": job.get("last_run", 0), "last_stats": job.get("last_stats", {}),
-            "resume_available": bool(pending or resume_pending) or os.path.isfile(resume_path(job)),
+            "resume_available": (bool(pending or resume_pending) or
+                                 (_resume_available(job) if acquired else os.path.isfile(resume_path(job)))),
             "finish_pending": pending, "resume_check_pending": resume_pending,
             "summary_pending": not acquired,
             "created": job.get("created", 0),

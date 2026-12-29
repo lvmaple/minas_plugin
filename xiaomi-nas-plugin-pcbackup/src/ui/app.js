@@ -436,9 +436,22 @@
 
   /* ── 备份流程 ──────────────────────────── */
 
-  function openBackup(job) {
+  function invalidateSelection() {
     state.scanToken = (state.scanToken || 0) + 1;
     state.pickToken = (state.pickToken || 0) + 1;
+  }
+
+  function backToJobs() {
+    if (state.running) return;
+    // 目录读取和比对可在返回后才响应，离开页面时撤销后续保存与扫描。
+    invalidateSelection();
+    state.job = null;
+    show("view-jobs");
+    loadJobs();
+  }
+
+  function openBackup(job) {
+    invalidateSelection();
     var token = state.pickToken;
     state.job = job;
     state.entries = null; state.plan = null; state.folder = "";
@@ -569,11 +582,11 @@
 
   function beginPick() {
     if (state.running) { toast("正在传输，先取消再重新选目录", true); return null; }
+    if (!state.job) return null;
     if (state.resumeRunId && state.resumeInfo && state.resumeInfo.source_kind === "browser" && !state.discardResumeOnRun) {
       state.browserResumeRequested = true;
     }
-    state.pickToken = (state.pickToken || 0) + 1;
-    state.scanToken = (state.scanToken || 0) + 1;
+    invalidateSelection();
     state.plan = null;
     state.resumeRunId = null;
     state.isResuming = false;
@@ -1108,14 +1121,12 @@
       var nativeCommitted = false;
       var url = "api/jobs/" + job.id + "/data?path=" + encodeURIComponent(rel) +
         "&generation=" + encodeURIComponent(generation) + "&offset=";
-      var checkSource = ((state.isResuming && state.sourcePath && !isNative) || (isNative && size === 0))
-        ? nativeStat(getBridge(), ent.abs, true).then(function (st) {
-            if (st.size !== size || Math.abs(Math.floor(st.mtimeMs) - mtime) > 1) {
-              throw new Error("PC 文件已变化，请重新扫描目录");
-            }
-          })
-        : Promise.resolve();
-      return checkSource.then(function () {
+      // 分块读取只读到计划长度，源文件增长时也可能读满，提交前必须再核对。
+      function checkChunkSource() {
+        if (!state.sourcePath || ent.file || (isNative && size > 0)) return Promise.resolve();
+        return verifyPcSource(getBridge(), ent.abs, size, mtime);
+      }
+      return checkChunkSource().then(function () {
         if (isNative || (state.sourcePath && !state.isResuming)) return 0;
         return api("GET", "api/jobs/" + job.id + "/part?path=" + encodeURIComponent(rel) +
           "&generation=" + encodeURIComponent(generation))
@@ -1191,8 +1202,10 @@
         .then(function () {
           if (nativeCommitted) return;
           return withRetry(function () {
-            return api("POST", "api/jobs/" + job.id + "/commit",
-              { p: rel, s: size, m: mtime, generation: generation });
+            return checkChunkSource().then(function () {
+              return api("POST", "api/jobs/" + job.id + "/commit",
+                { p: rel, s: size, m: mtime, generation: generation });
+            });
           }, "确认文件 " + rel);
         })
         .then(function () {
@@ -1540,6 +1553,16 @@
     });
   }
 
+  function verifyPcSource(bridge, absPath, size, mtime) {
+    return nativeStat(bridge, absPath, true).then(function (st) {
+      if (st.size !== size || Math.abs(Math.floor(st.mtimeMs) - mtime) > 1) {
+        var changed = new Error("PC 文件已变化，请重新扫描目录");
+        changed.status = 409;
+        throw changed;
+      }
+    });
+  }
+
   // 有限并发映射（stat 补 mtime 用）；fn 返回 Promise，失败位记 null
   function mapLimit(items, limit, fn) {
     var ret = new Array(items.length);
@@ -1703,14 +1726,7 @@
     }
     var info, nativeError;
     function checkSource() {
-      if (state.cancel) return Promise.reject({ cancelled: true });
-      return nativeStat(bridge, ent.abs, true).then(function (st) {
-        if (st.size !== size || Math.abs(Math.floor(st.mtimeMs) - mtime) > 1) {
-          var changed = new Error("PC 文件已变化，请重新扫描目录");
-          changed.status = 409;
-          throw changed;
-        }
-      });
+      return verifyPcSource(bridge, ent.abs, size, mtime);
     }
     return checkSource().then(function () {
       return withRetry(function () {
@@ -1774,7 +1790,8 @@
         selection_session: sourceSelectionSession, selection_seq: pick.token };
       if (changed) {
         var yes = await ask("切换备份目录？",
-          "从「" + previous + "」切换到「" + selected + "」？切换后将重建清单，原计划无法继续，已备份文件会保留。");
+          "从「" + previous + "」切换到「" + selected + "」？切换后将重建清单，原计划无法继续。" +
+          "相同相对路径的文件可能被覆盖，其他已有文件会保留。如需完整保留原备份，请使用新的目标目录。");
         if (!currentPick(pick)) return;
         if (!yes) {
           $("npPickPath").value = previous;
@@ -2082,8 +2099,7 @@
     $("btnNewJob").addEventListener("click", function () { openJobModal(null); });
     $("btnResume").addEventListener("click", resumeBackup);
     $("btnResumeFresh").addEventListener("click", function () {
-      state.pickToken = (state.pickToken || 0) + 1;
-      state.scanToken = (state.scanToken || 0) + 1;
+      invalidateSelection();
       state.resumeInfo = null;
       state.resumeRunId = null;
       state.browserResumeRequested = false;
@@ -2095,7 +2111,7 @@
     $("btnJobCancel").addEventListener("click", function () { $("jobModal").hidden = true; });
     $("fJobSub").addEventListener("input", updateDestPreview);
     $("chkPruneExcluded").addEventListener("change", syncPruneWarn);
-    $("btnBackJobs").addEventListener("click", function () { if (!state.running) { show("view-jobs"); loadJobs(); } });
+    $("btnBackJobs").addEventListener("click", backToJobs);
     $("btnBackFromHistory").addEventListener("click", function () { show("view-jobs"); });
     $("btnBackFromBrowse").addEventListener("click", function () { show("view-jobs"); });
     $("btnRepick").addEventListener("click", function () {
@@ -2109,7 +2125,7 @@
       $("btnCancel").disabled = true;
       log("正在取消传输，已完成的文件会保留…", "lg-err");
     });
-    $("btnDoneBack").addEventListener("click", function () { show("view-jobs"); loadJobs(); });
+    $("btnDoneBack").addEventListener("click", backToJobs);
     $("btnDoneAgain").addEventListener("click", reopenBackup);
     $("btnNativeConfirm").addEventListener("click", function () {
       nativePick($("npPickPath").value.trim());

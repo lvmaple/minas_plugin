@@ -207,6 +207,45 @@ class WorkflowTests(unittest.TestCase):
         backend._MANIFEST_CACHE.clear()
         self.assertEqual(self.scan([])["deleted"], ["new.txt"])
 
+    def test_folder_change_warning_distinguishes_overwrites_from_deletions(self):
+        self.seed("report.txt")
+        code, warning = backend.build_plan(self.job, {"folder": "other", "files": []})
+        self.assertEqual(code, 409)
+        self.assertEqual(warning["reason"], "folder_mismatch")
+        self.assertIn("相对路径", warning["message"])
+        self.assertIn("覆盖", warning["message"])
+
+    def test_edited_job_skips_revoked_checkpoint_but_protects_the_next_one(self):
+        files = [{"p": "a.txt", "s": 5, "m": self.mtime}]
+        for edit in ({"exclude": ["*.tmp"]}, {"dest_sub": "new"}, {"pc_path": r"E:\docs"}):
+            with self.subTest(edit=edit):
+                old = self.checkpoint(self.scan(files))
+                self.assertTrue(backend.job_summary(self.job)["resume_available"])
+                self.assertEqual(backend.update_job(self.job["id"], edit)[0], 200)
+                self.job = backend.load_jobs()[self.job["id"]]
+                backend._RESUME_ID_CACHE.clear()  # Simulate a service restart.
+                self.assertFalse(backend.job_summary(self.job)["resume_available"])
+                self.assertEqual(backend.resume_status(self.job)[0], 409)
+                self.assertEqual(backend.load_resume(self.job)["run_id"], old["run_id"])
+                new = self.checkpoint(self.scan(files))
+                self.assertNotEqual(old["run_id"], new["run_id"])
+                self.assertTrue(backend.job_summary(self.job)["resume_available"])
+                code, error = backend.build_plan(self.job, {"folder": "docs", "files": []})
+                self.assertEqual((code, error["reason"]), (409, "resume_pending"))
+                self.assertEqual(backend.load_resume(self.job)["run_id"], new["run_id"])
+                self.scan(files, replace_resume=True)
+
+    def test_rename_preserves_browser_resume_and_repeated_summaries_do_not_reload_plan(self):
+        info = self.checkpoint(self.scan([{"p": "a.txt", "s": 5, "m": self.mtime}]), browser=True)
+        self.assertEqual(backend.update_job(self.job["id"], {"name": "renamed"})[0], 200)
+        self.job = backend.load_jobs()[self.job["id"]]
+        backend._RESUME_ID_CACHE.clear()
+        with patch.object(backend, "load_resume", wraps=backend.load_resume) as load:
+            for _ in range(3):
+                self.assertTrue(backend.job_summary(self.job)["resume_available"])
+            self.assertLessEqual(load.call_count, 1)
+        self.assertEqual(backend.resume_status(self.job)[1]["run_id"], info["run_id"])
+
     def test_parent_child_conflict_on_create_edit_and_legacy_writes(self):
         original = self.seed("child/report.txt")
         self.assertEqual(backend.create_job({"name": "child", "dest_sub": "backup/child"})[0], 409)
@@ -295,6 +334,31 @@ class WorkflowTests(unittest.TestCase):
         info = self.checkpoint(plan, prune=True)
         self.assertEqual(backend.finish_run(self.job, self.stats(info, prune_excluded=True))[1]["status"], "ok")
         self.assertFalse(path.exists())
+
+    def test_bracket_exclusions_keep_matching_files_out_of_both_deletion_modes(self):
+        path = self.seed("sub/[draft]note.txt")
+        ordinary = self.seed("sub/done.txt")
+        self.job["exclude"] = ["[draft]*"]
+        backend.save_jobs({self.job["id"]: self.job})
+        plan = self.scan([{"p": "sub/done.txt", "s": 5, "m": self.mtime}])
+        self.assertEqual(plan["deleted"], [])
+        self.assertEqual(plan["excluded_kept"], 1)
+        self.assertEqual(plan["skipped"], 1)
+        for mode in ("del", "delete"):
+            code, results = backend.tombstone(self.job, ["sub/[draft]note.txt"], mode)
+            self.assertEqual((code, results[0]["status"]), (200, "ignored"))
+            self.assertEqual(path.read_bytes(), b"hello")
+        self.assertEqual(ordinary.read_bytes(), b"hello")
+
+    def test_excludes_match_literal_brackets_and_keep_wildcards_and_directory_rules(self):
+        for pattern, path, expected in (
+            ("[draft]*", "sub/[draft]a.txt", True), ("[draft]*", "sub/abc.txt", False),
+            ("docs/[01]?.*", "docs/[01]a.md", True), ("docs/[01]?.*", "docs/0a.md", False),
+            ("[tmp]/", "data/[tmp]/a", True), ("*.tmp", "data/X.TMP", False),
+            ("node_modules/", "src/node_modules/index.js", True),
+        ):
+            with self.subTest(pattern=pattern, path=path):
+                self.assertEqual(backend._match_excludes(path, [pattern]), expected)
 
     def test_browser_cancel_reopen_preserves_plan_and_partial_bytes(self):
         plan = self.scan([{"p": "a.txt", "s": 5, "m": self.mtime}])

@@ -38,7 +38,14 @@ class DockerStatusTests(unittest.TestCase):
         with urlopen(request, timeout=5) as response:
             return json.load(response)
 
-    def test_run_rejects_partial_mounts_and_invalid_extra_before_starting_a_container(self):
+    def test_run_by_image_id_passes_full_id_to_docker(self):
+        image = "sha256:" + "b" * 64
+        with patch.object(backend, "run_docker", return_value=(0, "abc", "")) as run, \
+                patch.object(backend, "log_op"):
+            self.assertTrue(self.post("deploy/run", image=image)["ok"])
+            run.assert_called_once_with(["run", "-d", image], timeout=60)
+
+    def test_run_rejects_partial_mounts_and_invalid_arguments_before_starting_a_container(self):
         with patch.object(backend, "run_docker", return_value=(0, "abc", "")) as run, \
                 patch.object(backend, "log_op"):
             for body, message in [
@@ -46,6 +53,8 @@ class DockerStatusTests(unittest.TestCase):
                 ({"volumes": [{"host": " ", "container": "/app"}]}, "挂载"),
                 ({"extra": '--label "missing'}, "额外参数"),
                 ({"extra": "--label dangling\\"}, "额外参数"),
+                ({"command": "/bin/sh -c 'echo incomplete"}, "启动命令"),
+                ({"command": "echo dangling\\"}, "启动命令"),
             ]:
                 with self.subTest(body=body):
                     with self.assertRaises(HTTPError) as failure:
@@ -55,10 +64,11 @@ class DockerStatusTests(unittest.TestCase):
             run.assert_not_called()
             result = self.post("deploy/run", image="demo:local", volumes=[
                 {}, {"host": " /data ", "container": "/app", "readonly": True}
-            ], extra='--label "name=two words"')
+            ], extra='--label "name=two words"', command='/bin/sh -c "echo two words"')
             self.assertTrue(result["ok"])
             run.assert_called_once_with(["run", "-d", "-v", "/data:/app:ro",
-                                         "--label", "name=two words", "demo:local"], timeout=60)
+                                         "--label", "name=two words", "demo:local",
+                                         "/bin/sh", "-c", "echo two words"], timeout=60)
 
     @unittest.skipIf(os.name == "nt", "shell helper requires Linux or WSL")
     def test_proxy_helper_reports_missing_pinned_image_without_pulling_it(self):

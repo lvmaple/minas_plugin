@@ -340,7 +340,7 @@ function fmtSize(b){
 
 // ==================== IMAGE DETAIL (drawer) ====================
 function openImageDetail(id,name){
-  var title=(name&&name.indexOf("<none>")<0)?name:(id||"").replace("sha256:","").slice(0,16);
+  var title=(name&&name!==id)?name:(id||"").replace("sha256:","").slice(0,16);
   openDrawer(title,'<div class="empty">加载中…</div>');
   fetchJSON(apiUrl("images/"+encodeURIComponent(id))).then(function(d){
     var c=d.detail||{};
@@ -379,6 +379,12 @@ function openImageDetail(id,name){
 
 // ==================== IMAGES ====================
 var allImages=[];
+function imageReference(image){
+  if(image.Repository&&image.Repository!=="<none>"&&image.Tag&&image.Tag!=="<none>"){
+    return image.Repository+":"+image.Tag;
+  }
+  return image.ID||"";
+}
 function fmtPullTime(ts){
   var d=new Date(ts*1000);
   function p(n){return (n<10?"0":"")+n;}
@@ -408,7 +414,7 @@ function renderImages(){
   var box=$("image-list");
   if(!items.length){box.innerHTML='<div class="empty"><div class="icon">💿</div>暂无镜像</div>';return;}
   box.innerHTML=items.map(function(x){
-    var full=(x.Repository||"<none>")+":"+(x.Tag||"none");
+    var full=imageReference(x);
     return '<div class="c-card" data-img="'+esc(full)+'" data-id="'+esc(x.ID)+'">'+
       '<div class="row1"><span class="cname">'+esc(x.Repository||"<none>")+"</span></div>"+
       '<div class="cimg">'+esc(x.Tag||"")+" · "+esc(x.ID||"").replace("sha256:","").slice(0,12)+"</div>"+
@@ -432,6 +438,7 @@ function renderImages(){
         e.stopPropagation();
         var act=btn.getAttribute("data-act");
         var img=card.getAttribute("data-img");
+        if(!img){toast("没有可用的镜像 ID");return;}
         if(act==="run"){
           // jump to deploy with image prefilled
           document.querySelector('.tab[data-view="deploy"]').click();
@@ -445,8 +452,6 @@ function renderImages(){
           toast("已填入镜像: "+img);
           return;
         }
-        if(img.indexOf("<none>")>=0)img=card.getAttribute("data-id");
-        if(!img){toast("没有可用的镜像 ID");return;}
         if(!confirm("确认删除镜像 "+img+"？"))return;
         fetchJSON(apiUrl("images/remove"),{
           method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({image:img})
@@ -692,10 +697,8 @@ function loadDeployImages(){
     var cur=sel.value;
     var opts=['<option value="">请选择镜像</option>'];
     (d.items||[]).forEach(function(x){
-      var full=(x.Repository&&x.Repository.indexOf("<none>")<0)
-        ?x.Repository+":"+(x.Tag||"latest")
-        :String(x.ID||"").replace("sha256:","");
-      if(!full||full.indexOf("<none>")>=0)return;
+      var full=imageReference(x);
+      if(!full)return;
       opts.push('<option value="'+esc(full)+'">'+esc(full)+"</option>");
     });
     opts.push('<option value="__custom__">手动输入…</option>');
@@ -752,8 +755,8 @@ $("btn-add-env").addEventListener("click",function(){
   $("dep-env").appendChild(row);
 });
 
-// Catch unfinished quotes and escapes before submitting. The backend splits the flags.
-function validExtraFlags(text){
+// Catch unfinished quotes and escapes before the backend splits the arguments.
+function validArguments(text){
   var quote="";
   for(var i=0;i<text.length;i++){
     var ch=text[i];
@@ -789,7 +792,9 @@ $("btn-deploy-run").addEventListener("click",function(){
   });
   if(incompleteMount){toast("挂载请同时填写主机路径和容器路径");return;}
   var extra=($("dep-extra").value||"").trim();
-  if(!validExtraFlags(extra)){toast("额外参数格式错误，请检查引号和转义符");return;}
+  if(!validArguments(extra)){toast("额外参数格式错误，请检查引号和转义符");return;}
+  var command=($("dep-cmd").value||"").trim();
+  if(!validArguments(command)){toast("启动命令格式错误，请检查引号和转义符");return;}
   var env=[];
   $("dep-env").querySelectorAll(".form-row").forEach(function(r){
     var k=r.querySelector(".e-key").value.trim();
@@ -805,7 +810,7 @@ $("btn-deploy-run").addEventListener("click",function(){
     ports:ports,
     volumes:volumes,
     env:env,
-    command:($("dep-cmd").value||"").trim(),
+    command:command,
     extra:extra
   };
 
@@ -870,6 +875,7 @@ function loadComposeList(){
         '<div class="row1"><span class="cname">'+esc(x.name)+"</span></div>"+
         '<div class="meta">'+warning+'<span class="chip">'+status+"</span></div>"+
         '<div class="actions">'+
+        '<button class="btn btn-sm btn-primary" data-act="start">启动</button>'+
         '<button class="btn btn-sm btn-warn" data-act="down">停止</button>'+
         '<button class="btn btn-sm btn-danger" data-act="rmproj">删除</button>'+
         "</div></div>";
@@ -879,19 +885,19 @@ function loadComposeList(){
         btn.addEventListener("click", function(){
           var proj = card.getAttribute("data-proj");
           var act = btn.getAttribute("data-act");
-          if(act === "down"){
-            if(!confirm("停止 Compose 项目 "+proj+"？")) return;
-            fetchJSON(apiUrl("compose/"+encodeURIComponent(proj)+"/down"),{method:"POST"}).then(function(r){
-              if(r.ok){ toast("已停止"); loadComposeList(); loadContainers(); loadOverview(); }
-              else toast("失败: "+(r.error||""));
-            }).catch(function(){ toast("请求失败"); });
-          } else {
-            if(!confirm("删除项目 "+proj+" 及其所有容器和文件？此操作不可恢复。")) return;
-            fetchJSON(apiUrl("compose/"+encodeURIComponent(proj)+"/remove"),{method:"POST"}).then(function(r){
-              if(r.ok){ toast("已删除"); loadComposeList(); loadContainers(); loadOverview(); }
-              else toast("失败: "+(r.error||""));
-            }).catch(function(){ toast("请求失败"); });
-          }
+          var action = {
+            start: {route:"start", prompt:"使用已保存的 YAML 启动 Compose 项目 "+proj+"？", done:"已启动"},
+            down: {route:"down", prompt:"停止 Compose 项目 "+proj+"？", done:"已停止"},
+            rmproj: {route:"remove", prompt:"删除项目 "+proj+" 及其所有容器和文件？此操作不可恢复。", done:"已删除"}
+          }[act];
+          if(!action || !confirm(action.prompt)) return;
+          btn.disabled = true;
+          fetchJSON(apiUrl("compose/"+encodeURIComponent(proj)+"/"+action.route),{method:"POST"}).then(function(r){
+            toast(r.ok ? action.done : "失败: "+(r.error||""));
+          }).catch(function(){ toast("请求失败"); }).then(function(){
+            btn.disabled = false;
+            loadComposeList(); loadContainers(); loadOverview();
+          });
         });
       });
     });

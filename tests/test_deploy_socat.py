@@ -473,6 +473,9 @@ class SocatUploadOverTlsTests(unittest.TestCase):
 
 class SocatStagingTests(unittest.TestCase):
     def setUp(self):
+        resolver = patch.object(deploy.socket, 'gethostbyname', return_value='192.0.2.14')
+        resolver.start()
+        self.addCleanup(resolver.stop)
         self.plugin = SimpleNamespace(plugin_id='motrix', name='fixture', script='deploy/deploy.sh', pass_host=True)
         self.connection = SimpleNamespace(uid='1234', host='nas.example.test')
         self.client = MagicMock()
@@ -501,7 +504,7 @@ class SocatStagingTests(unittest.TestCase):
                                                    f'/pool0/data/.deploy_staging-motrix-{self.attempt}/motrix.zip')
         install = self.client.run_command.call_args_list[1].args[0]
         self.assertTrue(install.startswith('set -eu; '))
-        self.assertTrue(install.endswith(f"/bin/sh {self.stage}/package/deploy/deploy.sh 1234 nas.example.test; "
+        self.assertTrue(install.endswith(f"/bin/sh {self.stage}/package/deploy/deploy.sh 1234 192.0.2.14; "
                                          f"printf '\\n%s\\n' {self.mark}"))
         cleanup = self.client.run_command.call_args.args[0]
         self.assertTrue(cleanup.startswith(f'rm -rf {self.stage} && '))

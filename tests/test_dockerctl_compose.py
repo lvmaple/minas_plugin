@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -31,6 +32,7 @@ class ComposeUpdateTests(unittest.TestCase):
         self.fail_down = False
         self.containers = {}
         self.other_project = False
+        self.fail_ownership = False
         self.ignore_rm = False
         self.cleanup = []
         self.fail_cleanup = False
@@ -50,6 +52,8 @@ class ComposeUpdateTests(unittest.TestCase):
             self.assertIn("--no-trunc", args)
             self.assertIn("label=com.docker.compose.project=demo", args)
             if args[-1] == '{{.Label "com.docker.compose.project.config_files"}}':
+                if self.fail_ownership:
+                    return subprocess.CompletedProcess(args, 1, "", "ownership query failed")
                 paths = [str(self.config)] * len(self.containers)
                 if self.other_project:
                     paths.append("/different/docker-compose.yml")
@@ -145,16 +149,69 @@ class ComposeUpdateTests(unittest.TestCase):
         self.assertTrue(self.post("compose/demo/down")["ok"])
         self.assertEqual(self.containers, {})
 
-    def test_project_name_collision_blocks_down_before_it_can_affect_another_yaml(self):
+    def test_ownership_checked_before_first_deploy_and_before_replacing_a_config(self):
+        self.other_project = True
+        failed = self.post("deploy/compose", name="demo", yaml="services: {app: {}}")
+        self.assertFalse(failed["ok"])
+        self.assertIn("项目归属", failed["error"])
+        self.assertFalse(self.config.parent.exists())
+        self.assertEqual(self.calls, [])
+        self.other_project = False
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml="services: {app: {}}")["ok"])
+        original = self.config.read_bytes()
+        self.calls.clear()
+        for collision, unavailable in ((True, False), (False, True)):
+            self.other_project = collision
+            self.fail_ownership = unavailable
+            result = self.post("deploy/compose", name="demo", yaml="services: {changed: {}}")
+            self.assertFalse(result["ok"])
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.config.read_bytes(), original)
+
+    def test_project_name_collision_blocks_start_down_and_remove(self):
         self.assertTrue(self.post("deploy/compose", name="demo", yaml="services: {app: {}}")["ok"])
         self.containers = {"a"*64: "app"}
         self.other_project = True
-        for action in ("down", "remove"):
+        self.calls.clear()
+        for action in ("start", "down", "remove"):
             with self.subTest(action=action):
                 self.assertFalse(self.post("compose/demo/" + action)["ok"])
                 self.assertTrue(self.config.exists())
                 self.assertEqual(self.cleanup, [])
-                self.assertFalse(any("down" in args for args in self.calls))
+                self.assertEqual(self.calls, [])
+
+    def test_start_reuses_saved_yaml_without_overwriting_it_or_accepting_a_new_config(self):
+        with self.assertRaises(HTTPError) as failure:
+            self.post("compose/demo/start")
+        self.assertEqual(failure.exception.code, 404)
+        self.assertEqual(self.calls, [])
+        config = "services: {app: {image: 'local/app:1'}}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=config)["ok"])
+        original = self.config.read_bytes()
+        for standalone in (False, True):
+            self.standalone_only = standalone
+            self.assertTrue(self.post("compose/demo/down")["ok"])
+            started = self.post("compose/demo/start", yaml="services: {other: {}}")
+            self.assertTrue(started["ok"])
+            cli = ["docker-compose"] if standalone else [backend.DOCKER_BIN, "compose"]
+            self.assertEqual(self.calls[-1], cli + ["-p", "demo", "-f", str(self.config), "up", "-d"])
+            self.assertEqual(self.commands[-1][2], config)
+            self.assertEqual(self.config.read_bytes(), original)
+
+    def test_partial_start_keeps_config_and_retries_failed_cleanup_before_starting(self):
+        config = "services: {app: {}, db: {}}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=config)["ok"])
+        self.containers = {"a"*64: "app"}
+        self.partial = {"b"*64: "db"}
+        self.fail_cleanup = True
+        self.assertIn("cleanup denied", self.post("compose/demo/start")["error"])
+        self.assertTrue(self.projects()[0]["deployment_failed"])
+        self.fail_cleanup = False
+        self.partial = {}
+        self.assertTrue(self.post("compose/demo/start")["ok"])
+        self.assertEqual(self.containers, {"a"*64: "app"})
+        self.assertFalse(self.projects()[0].get("deployment_failed"))
+        self.assertEqual(self.config.read_text(encoding="utf-8"), config)
 
     def test_available_plugin_keeps_service_details_and_does_not_retry_invalid_yaml(self):
         self.assertTrue(self.post("deploy/compose", name="demo", yaml="services: {}")["ok"])
@@ -178,7 +235,7 @@ class ComposeUpdateTests(unittest.TestCase):
         self.standalone_only = self.standalone_missing = True
         project = self.projects()[0]
         self.assertIn("docker-compose", project["error"])
-        for route in ("deploy/compose", "compose/demo/down", "compose/demo/remove"):
+        for route in ("deploy/compose", "compose/demo/start", "compose/demo/down", "compose/demo/remove"):
             with self.subTest(route=route):
                 result = self.post(route, name="demo", yaml="services: []")
                 self.assertFalse(result["ok"])

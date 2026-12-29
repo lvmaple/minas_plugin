@@ -11,6 +11,7 @@
 import argparse
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -561,18 +562,34 @@ def fix_text_crlf(archive):
     return changed
 
 
-def deploy_plugin(plugin, connection, client, workdir):
+def _install_arguments(plugin, connection):
+    if not plugin.pass_host:
+        return [connection.uid]
+    # Only the Motrix installer needs a literal address. Keep SSH and TLS on
+    # the configured host so their normal host and certificate checks apply.
+    try:
+        address = ipaddress.IPv4Address(connection.host)
+    except ipaddress.AddressValueError:
+        try:
+            address = ipaddress.IPv4Address(socket.gethostbyname(connection.host))
+        except (OSError, ValueError) as exc:
+            raise ValueError("Motrix 无法将 NAS 主机名解析为 IPv4 地址，请检查主机名或直接填写 IPv4 地址") from exc
+    return [connection.uid, str(address)]
+
+
+def deploy_plugin(plugin, connection, client, workdir, arguments=None):
     archive = workdir / f"{plugin.plugin_id}.zip"
     count = package_plugin(plugin, archive)
     fixed = fix_text_crlf(archive)
     print(f"\n==> {plugin.name}：已打包 {count} 个文件（CRLF 修正 {fixed} 个文本文件）")
 
     if connection.channel == "socat":
-        return _deploy_via_socat(plugin, connection, client, archive)
-    return _deploy_via_ssh(plugin, connection, client, archive)
+        return _deploy_via_socat(plugin, connection, client, archive, arguments=arguments)
+    return _deploy_via_ssh(plugin, connection, client, archive, arguments=arguments)
 
 
-def _deploy_via_ssh(plugin, connection, client, archive):
+def _deploy_via_ssh(plugin, connection, client, archive, *, arguments=None):
+    arguments = arguments or _install_arguments(plugin, connection)
     token = uuid.uuid4().hex[:12]
     stage = f"/tmp/codex-plugin-{plugin.plugin_id}-{token}"
     created = False
@@ -586,9 +603,6 @@ def _deploy_via_ssh(plugin, connection, client, archive):
             raise RuntimeError("上传插件包失败")
         source = f"{stage}/package"
         entry = f"{source}/{plugin.script}"
-        arguments = [connection.uid]
-        if plugin.pass_host:
-            arguments.append(connection.host)
         install = " ".join(shlex.quote(arg) for arg in ["/bin/sh", entry, *arguments])
         remote = (f"set -eu; mkdir -m 700 {shlex.quote(source)}; "
                   f"unzip -q {shlex.quote(stage + '/plugin.zip')} -d {shlex.quote(source)}; "
@@ -603,7 +617,8 @@ def _deploy_via_ssh(plugin, connection, client, archive):
             client.ssh(f"rm -rf -- {shlex.quote(stage)}", capture=True)
 
 
-def _deploy_via_socat(plugin, connection, client, archive):
+def _deploy_via_socat(plugin, connection, client, archive, *, arguments=None):
+    arguments = arguments or _install_arguments(plugin, connection)
     # 上传走 WebDAV（/pool0/data = /home/u<uid>/pool0/data），执行走 root shell
     attempt = uuid.uuid4().hex
     staging = f"/pool0/data/.deploy_staging-{plugin.plugin_id}-{attempt}"
@@ -633,9 +648,6 @@ def _deploy_via_socat(plugin, connection, client, archive):
     print(f"==> 已上传 {plugin.plugin_id}.zip（WebDAV 通道）")
     source = f"{home_stage}/package"
     entry = f"{source}/{plugin.script}"
-    arguments = [connection.uid]
-    if plugin.pass_host:
-        arguments.append(connection.host)
     install = " ".join(shlex.quote(arg) for arg in ["/bin/sh", entry, *arguments])
     script = (f"set -eu; mkdir -m 700 {shlex.quote(source)}; "
               f"unzip -q {shlex.quote(home_stage + '/' + plugin.plugin_id + '.zip')} -d {shlex.quote(source)}; "
@@ -726,9 +738,11 @@ def main(argv=None, root=ROOT):
         if not selected:
             print("未选择插件，没有上传或部署任何内容。")
             return 0
+        # Resolve installer inputs for the entire selection before the first upload.
+        batch = [(plugin, _install_arguments(plugin, connection)) for plugin in selected]
         with tempfile.TemporaryDirectory(prefix="xiaomi-nas-deploy-") as temp:
-            for plugin in selected:
-                deploy_plugin(plugin, connection, client, Path(temp))
+            for plugin, arguments in batch:
+                deploy_plugin(plugin, connection, client, Path(temp), arguments)
         return 0
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"错误：{exc}", file=sys.stderr)

@@ -11,7 +11,7 @@ import threading
 import unittest
 import zipfile
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +25,46 @@ spec.loader.exec_module(deploy)
 
 
 class DeployPluginsTests(unittest.TestCase):
+    def test_motrix_uses_ipv4_only_for_the_installer(self):
+        for channel in ('ssh', 'socat'):
+            with self.subTest(channel=channel), patch.object(deploy, 'read_config', return_value={}), \
+                    patch.object(deploy, 'make_client') as make_client, \
+                    patch.object(socket, 'gethostbyname', return_value='192.0.2.14') as resolve, \
+                    redirect_stdout(io.StringIO()):
+                client = make_client.return_value
+                client.ssh.return_value.returncode = client.scp.return_value.returncode = 0
+                client.run_command.side_effect = lambda script, timeout: script.split()[-1]
+                args = ['--host', 'nas.example.test', '--uid', '123', '--select', 'motrix',
+                        '--channel', channel, '--ssh-key=']
+                self.assertEqual(deploy.main(args), 0)
+                resolve.assert_called_once_with('nas.example.test')
+                self.assertEqual(make_client.call_args.args[0].host, 'nas.example.test')
+                command = client.ssh if channel == 'ssh' else client.run_command
+                install = command.call_args_list[1].args[0]
+                self.assertIn('/deploy/deploy.sh 123 192.0.2.14', install)
+                self.assertNotIn('nas.example.test', install)
+
+    def test_motrix_resolution_failure_stops_the_whole_batch_before_upload(self):
+        with patch.object(deploy, 'read_config', return_value={}), \
+                patch.object(deploy, 'make_client') as make_client, \
+                patch.object(socket, 'gethostbyname', side_effect=socket.gaierror('DNS failed')), \
+                patch.object(deploy, 'deploy_plugin') as deploy_plugin, \
+                redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()):
+            args = ['--host', 'nas.example.test', '--uid', '123', '--select', 'sysmon,motrix']
+            self.assertEqual(deploy.main(args), 1)
+            self.assertRegex(errors.getvalue(), 'Motrix.*IPv4')
+            deploy_plugin.assert_not_called()
+            make_client.return_value.upload.assert_not_called()
+
+    def test_motrix_resolution_does_not_affect_pack_only_other_plugins_or_ipv4(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(deploy, 'read_config', return_value={}), \
+                patch.object(deploy, 'make_client'), patch.object(deploy, 'deploy_plugin'), \
+                patch.object(socket, 'gethostbyname') as resolve, redirect_stdout(io.StringIO()):
+            self.assertEqual(deploy.main(['--select', 'motrix', '--pack-only', str(Path(temp) / 'm.zip')]), 0)
+            self.assertEqual(deploy.main(['--host', 'nas.example.test', '--uid', '123', '--select', 'sysmon']), 0)
+            self.assertEqual(deploy.main(['--host', '192.0.2.2', '--uid', '123', '--select', 'motrix']), 0)
+            resolve.assert_not_called()
+
     def test_discovers_only_plugins_with_nas_entrypoint(self):
         plugins = deploy.discover_plugins()
         self.assertEqual([p.plugin_id for p in plugins],

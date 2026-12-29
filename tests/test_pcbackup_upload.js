@@ -155,6 +155,7 @@ test('same-name folders on different drives require confirmation before resettin
   h.nativePick('E:\\docs'); await flush();
   assert.equal(h.requests.length, 0);
   assert.match(h.nodes.get('askText').textContent, /D:\\docs.*E:\\docs/);
+  assert.match(h.nodes.get('askText').textContent, /相同相对路径.*覆盖/);
   h.nodes.get('askOk').onclick(); await flush();
   assert.equal(h.requests[0].opt.method, 'PATCH');
   const body = JSON.parse(h.requests[0].opt.body);
@@ -194,6 +195,37 @@ test('a late directory selection cannot replace the latest source or plan', asyn
   assert.equal(h.requests.filter(r => r.opt.method === 'PATCH').length, 1);
 });
 
+test('back during directory listing prevents a late source save and replacement scan', async () => {
+  let listed;
+  const h = selectionHarness();
+  h.bind();
+  h.state.job = { ...job, pc_path: 'D:\\docs', resume_available: true };
+  h.nodes.get('btnResumeFresh').events.click();
+  h.bridge.getPcFileList = (input, progress, done) => { listed = done; };
+  h.nativePick('D:\\docs');
+  h.nodes.get('btnBackJobs').events.click();
+  listed({ files: [{ fullPath: 'D:\\docs\\new.txt', size: 5 }] });
+  await flush();
+  assert.equal(h.nodes.get('view-jobs').hidden, false);
+  assert.equal(h.requests.some(r => r.opt.method === 'PATCH' || r.url.endsWith('/scan')), false);
+});
+
+test('back stops polling the previous scan and is ignored during an upload', async () => {
+  const h = selectionHarness({ noBridge: true });
+  h.bind(); h.openBackup(job);
+  h.onPicked([browserFile()], 'docs'); await flush();
+  const polls = () => h.requests.filter(r => r.url.includes('/scan-status')).length;
+  assert.equal(polls(), 1);
+  h.nodes.get('btnBackJobs').events.click();
+  h.clock.tick(1000); await flush();
+  assert.equal(polls(), 1);
+  h.openBackup(job);
+  h.state.running = true;
+  h.nodes.get('btnBackJobs').events.click();
+  assert.equal(h.nodes.get('view-backup').hidden, false);
+  assert.equal(h.state.job, job);
+});
+
 test('the latest selection wins even when an earlier source PATCH is already in flight', async () => {
   let serverPath = 'C:\\old', oldAck, latestPatches = 0;
   const h = selectionHarness({ fetch: (url, opt, response) => {
@@ -223,6 +255,16 @@ test('the latest selection wins even when an earlier source PATCH is already in 
   assert.equal(h.state.sourcePath, 'E:\\docs');
   assert.equal(latestPatches, 2);
   assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 1);
+});
+
+test('brackets in a custom exclusion match a literal prefix and not a character set', async () => {
+  const h = selectionHarness({ noBridge: true });
+  h.state.job = { ...job, exclude: ['[draft]*'] };
+  const paths = ['[draft]note.txt', 'sub/[draft]memo.txt', 'draft.txt', 'sub/report.txt'];
+  h.onPicked(paths.map(p => ({ webkitRelativePath: 'docs/' + p, size: 5, lastModified: 1000 })), 'docs');
+  await flush();
+  const scan = JSON.parse(h.requests.find(r => r.url.endsWith('/scan')).opt.body);
+  assert.deepEqual(scan.files.map(f => f.p), ['draft.txt', 'sub/report.txt']);
 });
 
 test('a late browser filtering batch cannot overwrite a newer selection', async () => {
@@ -279,6 +321,43 @@ test('Node reader uses size and timestamp from the same stat after listing a gro
     assert.equal(JSON.parse(h.requests.find(r => r.url.endsWith('/commit')).opt.body).s, 10);
     assert.equal(h.nodes.get('runPhase').textContent, '完成');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Node reader rejects changed sources before uploading or committing a saved part', async t => {
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcbackup-check-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'a.txt');
+  for (const scenario of ['before upload', 'during upload', 'complete part', 'unchanged part']) {
+    const resume = scenario.endsWith('part');
+    const h = selectionHarness({ fetch(url, opt, response) {
+      if (url.includes('/part?')) return Promise.resolve(response({ code: 0, data: { size: 5 } }));
+      if (url.endsWith('/finish')) return Promise.resolve(response({ code: 0, data: {
+        phase: 'done', result: { status: JSON.parse(opt.body).failed ? 'partial' : 'ok' }
+      } }));
+    } });
+    fs.writeFileSync(file, 'hello');
+    const mtime = Math.floor(fs.statSync(file).mtimeMs);
+    h.setPcFs(fs);
+    h.bridge.getPcFileStats = (input, done) => done(fs.statSync(file));
+    Object.assign(h.state, { job, sourcePath: dir, resumeRunId: 'node-run', isResuming: resume,
+      fileMap: { 'a.txt': { abs: file, size: 5, mtime } },
+      plan: { generation, upload: [['a.txt', 5]], deleted: [], upload_bytes: 5, skipped: 0 } });
+    if (scenario === 'before upload') fs.writeFileSync(file, 'changed_data');
+    if (scenario === 'complete part') fs.utimesSync(file, 1000, 1000);
+    h.runUploadActive();
+    for (let i = 0; i < 100 && h.state.running && !h.xhrs.length; i++) await new Promise(setImmediate);
+    assert.equal(h.xhrs.length, scenario === 'during upload' ? 1 : 0, scenario);
+    if (scenario === 'during upload') {
+      fs.utimesSync(file, 1000, 1000);
+      h.xhrs[0].status = 200; h.xhrs[0].onload();
+    }
+    for (let i = 0; i < 100 && h.state.running; i++) await new Promise(setImmediate);
+    const unchanged = scenario === 'unchanged part';
+    assert.equal(h.requests.some(r => r.url.endsWith('/commit')), unchanged, scenario);
+    assert.equal(h.nodes.get('doneTag').textContent, unchanged ? '成功' : '部分失败', scenario);
+    if (!unchanged) assert.ok(h.nodes.get('runLog').childNodes.some(n => /重新扫描/.test(n.textContent)));
+  }
 });
 
 test('repicking during upload preserves the active native source', () => {

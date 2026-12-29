@@ -63,7 +63,9 @@ python -X utf8 deploy-plugins.py --select none
 
 部署多个插件可用 `python -X utf8 deploy-plugins.py --select sysmon,motrix`。只部署 sysmon 也可用 PowerShell 入口 `.\xiaomi-nas-plugin-sysmon\deploy\package-and-upload.ps1 -Channel socat`。
 
-两条通道都使用同一个插件包和 NAS 安装入口。sysmon 使用 `deploy/deploy2.sh`，其余三个使用 `deploy/deploy.sh`。Motrix 还会收到 NAS 地址参数。按单个插件 ID 打包或部署时，只检查该插件的 `INFO` 和安装脚本。按 ID 部署时直接显示所选插件的名称、ID 和版本。编号选择和多选沿用 `--list` 的完整列表及顺序。
+两条通道都使用同一个插件包和 NAS 安装入口。sysmon 使用 `deploy/deploy2.sh`，其余三个使用 `deploy/deploy.sh`。按单个插件 ID 打包或部署时，只检查该插件的 `INFO` 和安装脚本。按 ID 部署时直接显示所选插件的名称、ID 和版本。编号选择和多选沿用 `--list` 的完整列表及顺序。
+
+选择 Motrix 时，工具会在整批上传前将 NAS 主机名解析为 IPv4 地址，供 Motrix 安装脚本使用。SSH 和 socat 仍使用原连接地址。解析失败会停止本批部署，可将 `host` 改为 NAS 的 IPv4 地址后重试。离线打包和单独部署其他插件无需这一步。
 
 批量部署时，准备、上传或安装失败都会停止后续部署。socat 安装结果未确认时会保留暂存目录，请先检查插件状态再决定是否重试。若提示“已安装，暂存目录清理未确认”，只需检查提示中的暂存目录，无需重新安装。工具会继续处理后续插件，全部安装成功时退出码为 0。
 

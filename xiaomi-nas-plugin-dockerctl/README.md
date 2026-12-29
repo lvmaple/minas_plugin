@@ -9,7 +9,7 @@
 | 📊 概览 | 运行/停止/镜像/存储统计，状态分布图 |
 | 📦 容器 | 列表、搜索、启停/重启/删除、日志、详情（端口+挂载） |
 | 💿 镜像 | 列表、搜索、拉取、删除、一键部署 |
-| 🚀 部署 | **表单部署**（端口/挂载/环境变量）+ **Compose YAML 部署** |
+| 🚀 部署 | **表单部署**（端口/挂载/环境变量）+ **Compose YAML 部署**、项目启停与删除 |
 | 📁 存储 | 存储卷创建/删除 |
 | 🌐 网络 | 网络创建/删除（bridge/macvlan/overlay） |
 
@@ -31,6 +31,8 @@ PLUG_PORT=9302 DOCKER_BIN=$(which docker) python3 httpd.py
 部署前请核对[通道与证书要求](../DEPLOY-PLUGINS.md)，部署后参照 [DEPLOY.md](./DEPLOY.md) 中的验证清单。
 
 开机恢复会先恢复入口与服务配置，再异步启动业务服务，避免恢复服务与业务服务互相等待。恢复过程与其他三个插件共用锁，防止同时覆盖插件列表和 Nginx 配置；该锁不参与正常 Docker 操作。Compose 项目继续保存在 `/data/backup/plugins/dockerctl/compose`。
+
+在「部署 → Compose 项目」中，停止项目会移除容器并保留配置。点击「启动」即可按 NAS 上保存的 YAML 重建并启动项目，不会提交编辑框中未保存的内容。若要更新配置，请填写原项目名和新 YAML，再点击「部署 Compose」。
 
 ## 目录结构
 
@@ -68,6 +70,8 @@ PLUG_PORT=9302 DOCKER_BIN=$(which docker) python3 httpd.py
 | POST | `/api/images/pull` | 拉取镜像 |
 | **POST** | **`/api/deploy/run`** | **部署容器** |
 | **POST** | **`/api/deploy/compose`** | **部署 Compose** |
+| GET | `/api/compose` | 查看已保存的 Compose 项目 |
+| POST | `/api/compose/:name/{start,down,remove}` | 按已保存的配置启动、停止或移除项目 |
 | GET/POST | `/api/volumes` | 存储卷管理 |
 | GET/POST | `/api/networks` | 网络管理 |
 

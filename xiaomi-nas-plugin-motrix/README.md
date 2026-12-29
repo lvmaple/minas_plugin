@@ -6,7 +6,7 @@
 
 部署前确认 NAS 上已有 `/data/docker/docker` 和上面指定的官方镜像。Docker Hub 在本机不可达，GHCR 可用。
 
-从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。部署时会把 NAS 地址一并传给安装脚本。只需离线打包时，给 PowerShell 脚本加 `-OnlyPack`。
+从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。若使用主机名连接，工具会在上传前从本机解析 NAS 的 IPv4 地址并传给安装脚本。若解析失败，可直接填写 NAS 的 IPv4 地址。只需离线打包时，给 PowerShell 脚本加 `-OnlyPack`。
 
 - Python `python -X utf8 deploy-plugins.py --select motrix`
 - PowerShell `.\xiaomi-nas-plugin-motrix\deploy\package-and-upload.ps1`
@@ -17,7 +17,7 @@
 
 持久数据：`/data/motrix-server/data`。默认下载目录为 `/nas/pool0/u<UID>/data/motrix-downloads`；添加任务或在通用设置中使用 Motrix 自带的服务器文件夹选择器，可改为 `/nas/pool0/u<UID>/data` 内的其他目录。容器仅挂载并允许这个用户的 `data` 目录，Motrix 会拒绝越界路径和符号链接逃逸。插件界面使用小米橙白配色。
 
-插件仅在下载容器和 Web 代理均在运行时报告运行中。启用时若代理启动失败，插件会停止本次新启动的容器，保留此前已在运行的容器。解决代理故障后可重新启用。
+插件仅在下载容器和 Web 代理均在运行时报告运行中。启用时若代理启动失败，插件会停止本次新启动的容器，保留此前已在运行的容器。解决代理故障后可重新启用。页面连接检查失败时只显示 HTTP 状态码或网络错误提示，再次检查成功后自动清除。
 
 本插件使用平台的手动注册方法。`motrix-restore.service` 会在 NAS 重启后恢复插件目录、图标、列表条目和 Web 代理配置，再异步排入代理重启，让已运行的代理也刷新出站规则。`motrix-web-proxy.service` 通过仅 NAS 本地 root 可访问的 Unix socket 转发接口。容器本身由 Docker 的 `unless-stopped` 策略重启。
 
