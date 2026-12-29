@@ -752,6 +752,20 @@ $("btn-add-env").addEventListener("click",function(){
   $("dep-env").appendChild(row);
 });
 
+// Catch unfinished quotes and escapes before submitting. The backend splits the flags.
+function validExtraFlags(text){
+  var quote="";
+  for(var i=0;i<text.length;i++){
+    var ch=text[i];
+    if(ch==="\\"&&quote!=="'"){
+      if(++i===text.length)return false;
+    }else if(quote){
+      if(ch===quote)quote="";
+    }else if(ch==="'"||ch==='"')quote=ch;
+  }
+  return !quote;
+}
+
 $("btn-deploy-run").addEventListener("click",function(){
   var image=($("dep-image").value||"");
   if(image==="__custom__")image=($("dep-image-custom").value||"").trim();
@@ -766,12 +780,16 @@ $("btn-deploy-run").addEventListener("click",function(){
     var hi=parseInt(h),ci=parseInt(c);if(h&&c&&hi>=1&&hi<=65535&&ci>=1&&ci<=65535)ports.push({host:hi,container:ci,protocol:p});else if(h||c){portErr=true;msg="端口须为 1-65535 整数";}
   });
   if(portErr){toast(msg);return;}
-  var volumes=[];
+  var volumes=[],incompleteMount=false;
   $("dep-volumes").querySelectorAll(".form-row").forEach(function(r){
     var h=r.querySelector(".v-host").value.trim();
     var c=r.querySelector(".v-cont").value.trim();
     if(h&&c)volumes.push({host:h,container:c});
+    else if(h||c)incompleteMount=true;
   });
+  if(incompleteMount){toast("挂载请同时填写主机路径和容器路径");return;}
+  var extra=($("dep-extra").value||"").trim();
+  if(!validExtraFlags(extra)){toast("额外参数格式错误，请检查引号和转义符");return;}
   var env=[];
   $("dep-env").querySelectorAll(".form-row").forEach(function(r){
     var k=r.querySelector(".e-key").value.trim();
@@ -788,7 +806,7 @@ $("btn-deploy-run").addEventListener("click",function(){
     volumes:volumes,
     env:env,
     command:($("dep-cmd").value||"").trim(),
-    extra:($("dep-extra").value||"").trim()
+    extra:extra
   };
 
   toast("部署中…",8000);

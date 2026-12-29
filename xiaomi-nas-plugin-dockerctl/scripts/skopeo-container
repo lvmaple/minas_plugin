@@ -4,6 +4,11 @@ DOCKER_CLI="${DOCKER_BIN:-/data/docker/docker}"
 IMAGE="quay.io/skopeo/stable@sha256:064d2cefb512c97d5a22979599ca05b7198fd6176494a634e1f31bd6b5fbd77a"
 CONTAINER_NAME="${DOCKERCTL_CONTAINER_NAME:-dockerctl-skopeo-$$}"
 
+if ! "$DOCKER_CLI" image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "无法确认本地 Skopeo 镜像，请检查 Docker 服务。缺少镜像时请清空拉取代理，先直连拉取 $IMAGE" >&2
+    exit 1
+fi
+
 if [ -f /root/.docker/config.json ]; then
     exec "$DOCKER_CLI" run --rm --pull=never --network host --name "$CONTAINER_NAME" \
         -v /var/run/docker.sock:/var/run/docker.sock \

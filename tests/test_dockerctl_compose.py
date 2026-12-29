@@ -30,6 +30,8 @@ class ComposeUpdateTests(unittest.TestCase):
         self.standalone_missing = False
         self.fail_down = False
         self.containers = {}
+        self.other_project = False
+        self.ignore_rm = False
         self.cleanup = []
         self.fail_cleanup = False
         self.partial = {}
@@ -47,6 +49,11 @@ class ComposeUpdateTests(unittest.TestCase):
             self.assertIn("-a", args)
             self.assertIn("--no-trunc", args)
             self.assertIn("label=com.docker.compose.project=demo", args)
+            if args[-1] == '{{.Label "com.docker.compose.project.config_files"}}':
+                paths = [str(self.config)] * len(self.containers)
+                if self.other_project:
+                    paths.append("/different/docker-compose.yml")
+                return subprocess.CompletedProcess(args, 0, "".join(p + "\n" for p in paths), "")
             self.assertIn("label=com.docker.compose.project.config_files=" + str(self.config), args)
             rows = "".join(f"{cid} {service}\n" for cid, service in self.containers.items())
             return subprocess.CompletedProcess(args, 0, rows, "")
@@ -54,7 +61,7 @@ class ComposeUpdateTests(unittest.TestCase):
             self.cleanup.append(args[1:])
             if self.fail_cleanup:
                 return subprocess.CompletedProcess(args, 1, "", "cleanup denied")
-            if args[1] == "rm":
+            if args[1] == "rm" and not self.ignore_rm:
                 for cid in args[2:]:
                     del self.containers[cid]
             return subprocess.CompletedProcess(args, 0, "", "")
@@ -77,6 +84,11 @@ class ComposeUpdateTests(unittest.TestCase):
         self.commands.append((args[0], path, config))
         if self.fail_down and "down" in args:
             return subprocess.CompletedProcess(args, 1, "", "down failed")
+        if "down" in args:
+            # Plain down removes current services but leaves earlier services behind.
+            for cid, service in list(self.containers.items()):
+                if service + ":" in config or "--remove-orphans" in args:
+                    del self.containers[cid]
         if config == "services: [":
             return subprocess.CompletedProcess(args, 1, "", "invalid YAML")
         if self.partial and "up" in args:
@@ -107,6 +119,42 @@ class ComposeUpdateTests(unittest.TestCase):
         prefix = ["docker-compose", "-p", "demo", "-f", str(self.config)]
         self.assertEqual(self.calls, [prefix + args for args in (
             ["up", "-d"], ["ps", "-q"], ["down"], ["down", "--remove-orphans"])])
+
+    def test_down_after_successful_update_removes_only_confirmed_leftover_ids(self):
+        original = "services: {app: {}, retired: {}}"
+        updated = "services: {app: {}}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=original)["ok"])
+        self.containers = {"a"*64: "app", "b"*64: "retired"}
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=updated)["ok"])
+        self.assertTrue(self.post("compose/demo/down")["ok"])
+        self.assertEqual(self.cleanup, [["stop", "b"*64], ["rm", "b"*64]])
+        self.assertEqual(self.containers, {})
+        self.assertEqual(self.config.read_text(encoding="utf-8"), updated)
+
+    def test_down_stays_retryable_when_an_orphan_cannot_be_removed(self):
+        config = "services: {app: {}}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=config)["ok"])
+        self.containers = {"b"*64: "retired"}
+        self.fail_cleanup = True
+        self.assertIn("cleanup denied", self.post("compose/demo/down")["error"])
+        self.fail_cleanup = False
+        self.ignore_rm = True
+        self.assertFalse(self.post("compose/demo/down")["ok"])
+        self.assertEqual(self.config.read_text(encoding="utf-8"), config)
+        self.ignore_rm = False
+        self.assertTrue(self.post("compose/demo/down")["ok"])
+        self.assertEqual(self.containers, {})
+
+    def test_project_name_collision_blocks_down_before_it_can_affect_another_yaml(self):
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml="services: {app: {}}")["ok"])
+        self.containers = {"a"*64: "app"}
+        self.other_project = True
+        for action in ("down", "remove"):
+            with self.subTest(action=action):
+                self.assertFalse(self.post("compose/demo/" + action)["ok"])
+                self.assertTrue(self.config.exists())
+                self.assertEqual(self.cleanup, [])
+                self.assertFalse(any("down" in args for args in self.calls))
 
     def test_available_plugin_keeps_service_details_and_does_not_retry_invalid_yaml(self):
         self.assertTrue(self.post("deploy/compose", name="demo", yaml="services: {}")["ok"])

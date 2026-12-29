@@ -4,9 +4,20 @@ DOCKER=/data/docker/docker
 NAME=motrix-server
 
 _start() {
-    "$DOCKER" start "$NAME" >/dev/null || return 1
-    if [ -f "$unit_dir/$service" ]; then
-        systemctl restart "$service"
+    if [ ! -f "$unit_dir/$service" ]; then
+        "$DOCKER" start "$NAME" >/dev/null
+        return $?
+    fi
+    was_running="$("$DOCKER" inspect -f '{{.State.Running}}' "$NAME")" || return 1
+    if [ "$was_running" != true ]; then
+        "$DOCKER" start "$NAME" >/dev/null || return 1
+    fi
+    if ! systemctl restart "$service"; then
+        # Leave a server that was running before this attempt alone.
+        if [ "$was_running" = false ]; then
+            "$DOCKER" stop "$NAME" >/dev/null || echo 'Motrix 容器回滚失败，请检查运行状态' >&2
+        fi
+        return 1
     fi
 }
 
@@ -17,7 +28,8 @@ lifecycle="$(dirname "$0")/plugin-lifecycle.sh"
 case "$1" in
   postinstall|start) _start; exit $? ;;
   status)
-    if [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; then
+    if [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ] &&
+        systemctl is-active --quiet "$service"; then
       echo running; exit 0
     fi
     echo stopped; exit 1 ;;

@@ -147,14 +147,21 @@ def _lifecycle(jid):
 
 
 def _destination_conflict(jobs, destination, jid=None):
-    """已保存的目标是解析后的绝对路径。比较时也兼容旧路径的分隔符和末尾斜杠。"""
+    """任务递归管理目标目录，不能与其他任务同名或互为父子目录。"""
     target = os.path.normcase(os.path.normpath(destination))
     for other_id, other in jobs.items():
         if other_id == jid:
             continue
         path = other.get("destination")
-        if path and os.path.normcase(os.path.normpath(path)) == target:
-            return "目标目录与任务「%s」重复，请为每个任务选择独立的备份目录" % other["name"]
+        if not path:
+            continue
+        path = os.path.normcase(os.path.normpath(path))
+        try:
+            shared = os.path.commonpath((target, path))
+        except ValueError:  # 不同盘符
+            continue
+        if shared in (target, path):
+            return "目标目录与任务「%s」重复或嵌套，请为每个任务选择独立的备份目录" % other["name"]
     return None
 
 
@@ -172,7 +179,7 @@ def _job_operation(exclusive=False, check=True):
                     current = jobs.get(jid)
                     if current is None:
                         return 404, "任务不存在"
-                    if any(current.get(k) != job.get(k) for k in ("destination", "exclude", "pc_path")):
+                    if any(current.get(k) != job.get(k) for k in ("destination", "exclude", "pc_path", "manifest_id")):
                         return 409, "任务配置已变化，请刷新任务"
                     # 升级前可能已有重复目标，旧断点和已发出的文件请求同样需要拦截。
                     conflict = _destination_conflict(jobs, current["destination"], jid)
@@ -317,18 +324,18 @@ RUN_KEEP_DONE = 5                # 压实后保留最近 N 段已折叠日志作
 
 _MANIFEST_CACHE = {}             # jid -> {"m": manifest}（内存态 = 主档+运行日志折叠结果）
 _RUN_CURRENT = {}                # jid -> 当前运行日志文件名（压实后重置，下次写入新建）
-_MANIFEST_PATH_CACHE = {}        # jid -> (etc_path, mirror_path) 只算一次
+_MANIFEST_PATH_CACHE = {}        # jid -> (destination, (etc_path, mirror_path))
 
 
 def manifest_paths(job):
     key = job["id"]
     c = _MANIFEST_PATH_CACHE.get(key)
-    if c is None:
+    if c is None or c[0] != job["destination"]:
         etc_path = os.path.join(job_dir(key), "manifest.json")
         mirror_path = safe_join(job["destination"], MIRROR_DIRNAME + "/manifest.json")
-        c = (etc_path, mirror_path)
+        c = (job["destination"], (etc_path, mirror_path))
         _MANIFEST_PATH_CACHE[key] = c
-    return c
+    return c[1]
 
 
 def runs_dir(job):
@@ -345,8 +352,10 @@ def _run_list_all(job):
 def _run_names(job):
     """全部运行日志（含已折叠的 .done），按时间序。
     折叠是幂等的，全量重放可最大化恢复：主档/镜像全丢时账本仍能从日志重建。"""
+    # 老任务沿用原日志。切换目录后只重放新清单的日志，包括压实过的 .done。
+    suffix = "-" + job["manifest_id"] if job.get("manifest_id") else ""
     names = [n for n in _run_list_all(job)
-             if n.endswith(".jsonl") or n.endswith(".done")]
+             if n.endswith((suffix + ".jsonl", suffix + ".done"))]
     return sorted(names)
 
 
@@ -357,7 +366,8 @@ def _run_append(job, lines):
         return
     name = _RUN_CURRENT.get(job["id"])
     if name is None:
-        name = "run-%d.jsonl" % time.time_ns()
+        suffix = "-" + job["manifest_id"] if job.get("manifest_id") else ""
+        name = "run-%d%s.jsonl" % (time.time_ns(), suffix)
         _RUN_CURRENT[job["id"]] = name
     d = runs_dir(job)
     os.makedirs(d, exist_ok=True)
@@ -446,15 +456,23 @@ def _manifest_write_disk(job, m):
             pass
 
 
+def _empty_manifest(job, folder=""):
+    return {"version": 1, "manifest_id": job.get("manifest_id"), "folder": folder,
+            "files": {}, "excluded": []}
+
+
 def load_manifest(job):
     """账本 = 主档（上次压实结果）+ 未折叠运行日志，折叠为内存 dict。
     返回缓存里的同一个 dict；改动请走 manifest_* 助手（追加日志行）。"""
     with _job_lock(job["id"]):
         c = _MANIFEST_CACHE.get(job["id"])
-        if c is not None:
+        manifest_id = job.get("manifest_id")
+        if c is not None and c["m"].get("manifest_id") == manifest_id:
             return c["m"]
         etc_path, mirror_path = manifest_paths(job)
         m = _load_json(etc_path, None)
+        if m is not None and m.get("manifest_id") != manifest_id:
+            m = None
         # 带 folder/excluded 的空账本是合法状态（目录切换 reset 的结果），必须信任主档；
         # 只有主档缺失/损坏/真全空（folder、excluded 也空）才回退镜像，
         # 否则陈旧镜像会复活旧目录条目或丢掉 excluded 列表
@@ -462,10 +480,11 @@ def load_manifest(job):
                           and not m.get("excluded"))) and mirror_path:
             m2 = _load_json(mirror_path, None)
             # 任务列表也会加载清单。共享目录中的镜像无法归属，不能缓存到另一任务。
-            if m2 and m2.get("files") and not _destination_conflict(load_jobs(), job["destination"], job["id"]):
+            if (m2 and m2.get("manifest_id") == manifest_id and m2.get("files")
+                    and not _destination_conflict(load_jobs(), job["destination"], job["id"])):
                 m = m2
         if m is None:
-            m = {"version": 1, "folder": "", "files": {}}
+            m = _empty_manifest(job)
         m.setdefault("files", {})
         m.setdefault("folder", "")
         if not isinstance(m.get("excluded"), list):
@@ -546,7 +565,7 @@ def manifest_reset(job, folder):
     顺序约束：先作废日志、再原子写主档，最后才换内存缓存——中途失败时旧账本仍在盘上，
     残存日志也不会被重放到错误的主档上。"""
     with _job_lock(job["id"]):
-        m = {"version": 1, "folder": folder, "files": {}, "excluded": []}
+        m = _empty_manifest(job, folder)
         _RUN_CURRENT.pop(job["id"], None)
         for name in _run_list_all(job):
             p = os.path.join(runs_dir(job), name)
@@ -2032,6 +2051,7 @@ def create_job(body):
             return 400, "创建目录失败: %s" % e
         jobs[jid] = {
             "id": jid, "name": name, "destination": dest, "dest_sub": dest_sub,
+            "manifest_id": uuid.uuid4().hex,
             "purge_allowed": purge_allowed,
             "exclude": exclude, "folder": "", "pc_path": pc_path,
             "created": int(time.time()), "last_run": 0, "last_stats": {},
@@ -2102,7 +2122,13 @@ def update_job(jid, body):
                     record = None
                 _bind_legacy_resume(old_job, record, _native_generation(old_job))
                 _rotate_native_generation(job)
-            _MANIFEST_PATH_CACHE.pop(jid, None)
+            if (job["destination"] != old_job["destination"] or
+                    (body.get("reset_source_manifest") is True and job.get("pc_path") != old_job.get("pc_path"))):
+                # 标识随配置原子发布。旧目录的日志、排除记录和恢复镜像都不属于新清单。
+                job["manifest_id"] = uuid.uuid4().hex
+                _MANIFEST_CACHE.pop(jid, None)
+                _RUN_CURRENT.pop(jid, None)
+                _SCAN_STATE.pop(jid, None)
         if job != old_job:
             save_jobs(jobs)
     return 200, "ok"
@@ -2140,6 +2166,7 @@ def delete_job(jid, purge):
         _SOURCE_SELECTIONS.pop(jid, None)
     with _job_lock(jid):
         _MANIFEST_CACHE.pop(jid, None)
+        _MANIFEST_PATH_CACHE.pop(jid, None)
         _RUN_CURRENT.pop(jid, None)
         _RESUME_ID_CACHE.pop(jid, None)
     import shutil

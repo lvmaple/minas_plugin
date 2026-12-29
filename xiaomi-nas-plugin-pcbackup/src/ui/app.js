@@ -1759,6 +1759,40 @@
     });
   }
 
+  function sourceDirectory(path) {
+    return path.replace(/\\/g, "/").replace(/\/+$/, "");
+  }
+
+  // 保存目录会撤销旧计划。先确认完整路径，若另一选择已保存则按最新来源重新判断。
+  async function rememberNativeSource(pcPath, pick) {
+    var job = pick.job;
+    for (var attempt = 1; currentPick(pick); attempt++) {
+      var previous = job.pc_path || "";
+      var changed = previous && sourceDirectory(previous) !== sourceDirectory(pcPath);
+      var selected = changed || !previous ? pcPath : previous;
+      var body = { pc_path: selected, expected_pc_path: previous,
+        selection_session: sourceSelectionSession, selection_seq: pick.token };
+      if (changed) {
+        var yes = await ask("切换备份目录？",
+          "从「" + previous + "」切换到「" + selected + "」？切换后将重建清单，原计划无法继续，已备份文件会保留。");
+        if (!currentPick(pick)) return;
+        if (!yes) {
+          $("npPickPath").value = previous;
+          if (job.resume_available) openBackup(job);
+          return;
+        }
+        body.reset_source_manifest = true;
+      }
+      try {
+        await api("PATCH", "api/jobs/" + job.id, body);
+        return selected;
+      } catch (error) {
+        if (!currentPick(pick) || !error.data || error.data.reason !== "source_changed" || attempt >= RETRY_MAX) throw error;
+        job.pc_path = error.data.pc_path;
+      }
+    }
+  }
+
   // 原生读取入口：整树 → 排除过滤 → 并发补 mtime → 走既有比对流水
   function nativePick(pcPath, pick) {
     var job = state.job;
@@ -1773,13 +1807,12 @@
       if (!currentPick(pick)) return;
       if (!data || !Array.isArray(data.files)) throw new Error("目录读取结果无效，请重新选择");
       var files = data.files;
-      var rootNorm = pcPath.replace(/[\\/]+$/, "");
+      var rootN = sourceDirectory(pcPath);
       var entries = [], seen = {}, skippedOut = 0;
       for (var i = 0; i < files.length; i++) {
         var full = files[i].fullPath || "";
         if (!full) continue;
         var norm = full.replace(/\\/g, "/");
-        var rootN = rootNorm.replace(/\\/g, "/");
         if (norm.indexOf(rootN + "/") !== 0) { skippedOut++; continue; }  // junction 逃逸出根的不收
         var rel = norm.slice(rootN.length + 1);
         if (!rel || rel.slice(-1) === "/") continue;
@@ -1815,29 +1848,11 @@
         if (statFail) {
           log("[目录读取] ⚠ " + statFail + " 个文件取不到 mtime（会被判变更重传）：" + failSamples.join(" | "), "lg-err");
         }
-        // 根目录名取末段：Windows 路径是反斜杠，必须先归一化，
-        // 否则 "D:\work" 整串被当目录名，触发假的 folder_mismatch（踩过）
-        var leaf = rootNorm.replace(/\\/g, "/").split("/").pop() || "目录";
-        if (!currentPick(pick)) return;
-        // Saving a source changes the request generation. Do it before scanning
-        // so the new plan cannot be invalidated by our own delayed PATCH.
-        var rememberAttempts = 0;
-        function rememberSource() {
-          if (!currentPick(pick)) return Promise.resolve();
-          return api("PATCH", "api/jobs/" + job.id,
-            { pc_path: pcPath, expected_pc_path: job.pc_path || "",
-              selection_session: sourceSelectionSession, selection_seq: pick.token }).catch(function (error) {
-              if (currentPick(pick) && error.data && error.data.reason === "source_changed" && ++rememberAttempts < RETRY_MAX) {
-                job.pc_path = error.data.pc_path;
-                return rememberSource();
-              }
-              throw error;
-            });
-        }
-        return rememberSource().then(function () {
-          if (!currentPick(pick)) return;
-          job.pc_path = pcPath;
-          state.sourcePath = pcPath;
+        var leaf = rootN.split("/").pop() || "目录";
+        return rememberNativeSource(pcPath, pick).then(function (saved) {
+          if (!saved || !currentPick(pick)) return;
+          job.pc_path = saved;
+          state.sourcePath = saved;
           finishPick(entries, leaf, "读取目录" + (statFail ? "（mtime 取不到 " + statFail + " 个）" : ""),
             files.length - entries.length - skippedOut, pick);
         });
@@ -1847,6 +1862,11 @@
       setPickStatus(null);
       toast("读取目录失败：" + (e && e.message), true);
     });
+  }
+
+  function rejectMultipleFolders() {
+    setPickStatus(null);
+    toast("一次只能选择一个文件夹，请重新选择。", true);
   }
 
   // 原生目录选择框。preload 真实签名（反混淆 bridge.js 确认）：
@@ -1877,11 +1897,13 @@
         done();
         if (!currentPick(pick)) return;
         if (!v || v.canceled) { setPickStatus(null); return; }
+        var paths = v.filePaths || v;
+        if (Array.isArray(paths) && paths.length > 1) return rejectMultipleFolders();
         var p = extractWinPath(v);
         if (p) {
           $("npPickPath").value = p;
           toast("✓ 选目录成功：" + p);
-          nativePick(p, pick);   // 显式选好目录＝确认，直接开始
+          nativePick(p, pick);
         } else {
           toast("没有捕获到选择结果", true);
         }
@@ -1917,16 +1939,16 @@
   }
 
   // 拖拽取绝对路径：必须喂真数组（FileList 本体无效）
-  function nativeDropPath(e) {
+  function nativeDropPaths(e) {
     var bridge = getBridge();
-    if (!bridge) return Promise.resolve("");
+    if (!bridge) return [];
     var files = e.dataTransfer && e.dataTransfer.files;
     var arr = files ? Array.prototype.slice.call(files) : [];
     try {
       var r = bridge.getDropFilePaths(arr);
-      return Promise.resolve(Array.isArray(r) && r.length ? r[0] : "");
+      return Array.isArray(r) ? r : [];
     } catch (err) {
-      return Promise.resolve("");
+      return [];
     }
   }
 
@@ -2001,13 +2023,14 @@
     function classicDrop(e, pick) {
       var items = e.dataTransfer && e.dataTransfer.items;
       if (!items || !items.length) return;
-      var entries = [];
-      var rootName = "";
+      var root = null;
       for (var i = 0; i < items.length; i++) {
         var entry = items[i].webkitGetAsEntry && items[i].webkitGetAsEntry();
-        if (entry) { entries.push(entry); if (!rootName) rootName = entry.name; }
+        if (!entry) continue;
+        if (root) return rejectMultipleFolders();
+        root = entry;
       }
-      if (!entries.length) return;
+      if (!root) return;
       var found = 0, lastUpd = 0;
       var onFile = function () {
         if (!currentPick(pick)) return;
@@ -2019,14 +2042,9 @@
         }
       };
       setPickStatus("正在读取拖入的目录…");
-      Promise.all(entries.map(function (en) { return traverseEntry(en, onFile); })).then(function (xs) {
+      traverseEntry(root, onFile).then(function (files) {
         if (!currentPick(pick)) return;
-        var flat = [].concat.apply([], xs);
-        var files = flat.map(function (x) { return x.file; });
-        // 多个拖入项时用第一项名字当根目录
-        var fake = { length: files.length };
-        for (var j = 0; j < files.length; j++) fake[j] = files[j];
-        onPicked(fake, rootName, pick);
+        onPicked(files.map(function (x) { return x.file; }), root.name, pick);
       }).catch(function (error) {
         if (!currentPick(pick)) return;
         setPickStatus(null);
@@ -2043,18 +2061,16 @@
     dz.addEventListener("drop", function (e) {
       var pick = beginPick();
       if (!pick) return;
-      // 桌面 App 内优先取绝对路径走原生读取（显式拖放＝确认）；取不到回退经典读取
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 1) return rejectMultipleFolders();
+      // 桌面 App 内优先取绝对路径走原生读取，取不到回退经典读取。
       if (getBridge() && !state.browserResumeRequested) {
-        nativeDropPath(e).then(function (p) {
-          if (!currentPick(pick)) return;
-          if (p) {
-            $("npPickPath").value = p;
-            nativePick(p, pick);
-          } else {
-            classicDrop(e, pick);
-          }
-        });
-        return;
+        var paths = nativeDropPaths(e);
+        if (paths.length > 1) return rejectMultipleFolders();
+        if (paths[0]) {
+          $("npPickPath").value = paths[0];
+          nativePick(paths[0], pick);
+          return;
+        }
       }
       classicDrop(e, pick);
     });

@@ -17,6 +17,8 @@
 
 持久数据：`/data/motrix-server/data`。默认下载目录为 `/nas/pool0/u<UID>/data/motrix-downloads`；添加任务或在通用设置中使用 Motrix 自带的服务器文件夹选择器，可改为 `/nas/pool0/u<UID>/data` 内的其他目录。容器仅挂载并允许这个用户的 `data` 目录，Motrix 会拒绝越界路径和符号链接逃逸。插件界面使用小米橙白配色。
 
+插件仅在下载容器和 Web 代理均在运行时报告运行中。启用时若代理启动失败，插件会停止本次新启动的容器，保留此前已在运行的容器。解决代理故障后可重新启用。
+
 本插件使用平台的手动注册方法。`motrix-restore.service` 会在 NAS 重启后恢复插件目录、图标、列表条目和 Web 代理配置，再异步排入代理重启，让已运行的代理也刷新出站规则。`motrix-web-proxy.service` 通过仅 NAS 本地 root 可访问的 Unix socket 转发接口。容器本身由 Docker 的 `unless-stopped` 策略重启。
 
 四个插件的开机恢复脚本共用恢复锁，串行更新插件列表和代理配置。Motrix 部署用这把锁先发布完整快照，再切换程序文件，原有运行目录留在原处。开机恢复按实际使用的插件文件更新注册版本和前端配置。

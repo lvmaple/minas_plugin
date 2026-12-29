@@ -217,6 +217,58 @@ def install_standard(source, home, pending, registry, lock, plugin, user, gid):
             write_json(registry, data)
 
 
+def _nginx_location(plugin, uid, port):
+    options = {
+        'pcbackup': '''  client_max_body_size 256m;
+  proxy_request_buffering off;
+  proxy_read_timeout 3600s;
+  proxy_send_timeout 3600s;
+  add_header Access-Control-Allow-Origin "*" always;''',
+        'dockerctl': '''  client_max_body_size 16m;
+  proxy_read_timeout 330s;
+  proxy_send_timeout 330s;''',
+        'sysmon': '  add_header Access-Control-Allow-Origin "*" always;',
+    }
+    return f"""
+# === {plugin} (auto-added) ===
+location ~ ^/plugin/u?{uid}/{plugin}/api/ {{
+  rewrite ^/plugin/u?{uid}/{plugin}/(api/.*)$ /$1 break;
+  proxy_pass http://127.0.0.1:{port};
+  proxy_set_header Host $host;
+  proxy_set_header X-Real-IP $remote_addr;
+  proxy_set_header X-Forwarded-Proto https;
+  proxy_http_version 1.1;
+{options[plugin]}
+  add_header Cache-Control "no-store";
+}}
+# === /{plugin} ===
+""".encode('utf-8')
+
+
+def ensure_nginx_route(path, plugin, uid, port, *, restoring=False):
+    """Install and activate a route while the caller holds the shared restore lock."""
+    original = path.read_bytes()
+    changed = f'{plugin}/api/'.encode() not in original
+    if restoring and not changed:
+        return
+    try:
+        if changed:
+            lines = original.splitlines(keepends=True)
+            index = next((i for i, line in enumerate(lines) if b'location /plugin' in line), len(lines))
+            lines.insert(index, _nginx_location(plugin, uid, port))
+            path.write_bytes(b''.join(lines))
+        # A rule left by a failed older deployment may never have been loaded.
+        subprocess.run(['nginx', '-t'], check=True)
+        if restoring and subprocess.run(['systemctl', 'is-active', '--quiet', 'nginx']).returncode:
+            # At boot Nginx can still be down. Its first start reads the tested file.
+            return
+        subprocess.run(['nginx', '-s', 'reload'], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        if changed:
+            path.write_bytes(original)
+        raise
+
+
 def publish_standard(home, pending, registry, lock, plugin):
     """Promote a complete recovery snapshot after the deployed service passes health checks."""
     backup = pending.parent

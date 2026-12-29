@@ -137,6 +137,36 @@ async function actions({ state = 'running', image, stopOK = true, projects, onRe
   return { element, posts, requests };
 }
 
+test('deployment rejects incomplete mounts and malformed extra flags without losing valid quoted arguments', async () => {
+  const { element, posts } = await actions();
+  element('dep-image').value = 'demo:local';
+  const row = (host, container) => ({
+    querySelector: selector => ({ value: selector === '.v-host' ? host : container })
+  });
+  const deploy = () => element('btn-deploy-run').click();
+  for (const bad of [row('/data', ''), row(' ', '/app')]) {
+    element('dep-volumes').querySelectorAll = () => [row('/other', '/other'), bad];
+    deploy();
+    assert.match(element('toast').textContent, /挂载/);
+    assert.equal(posts.length, 0);
+  }
+  element('dep-volumes').querySelectorAll = () => [row('', ''), row(' /data ', '/app')];
+  for (const bad of ['--label "open', "--label 'open", '--label dangling\\']) {
+    element('dep-extra').value = bad;
+    deploy();
+    assert.match(element('toast').textContent, /额外参数/);
+    assert.equal(posts.length, 0);
+  }
+  const extra = String.raw`--label "name=a \"quote\"" --label 'x=a "b"'`;
+  element('dep-extra').value = extra;
+  deploy();
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], 'deploy/run');
+  assert.deepEqual(posts[0][1].volumes, [{ host: '/data', container: '/app' }]);
+  assert.equal(posts[0][1].extra, extra);
+});
+
 test('running shortcut issues a single filtered query and ignores a late all-containers response', async () => {
   let complete;
   const { element, requests } = await actions({ onRequest(route) {

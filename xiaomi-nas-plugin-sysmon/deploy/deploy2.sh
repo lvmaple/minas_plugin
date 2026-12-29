@@ -64,45 +64,18 @@ sleep 2
 curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" || { echo "    ⚠️ 后端未响应，查看 journalctl -u ${PLUGIN}.service"; exit 1; }
 echo ""
 
-echo "==> [5/7] 注入 Nginx 反代规则（UID 已参数化，修复旧脚本硬编码）"
-if [ -f "$NGINX_CONF" ]; then
-  if ! grep -q "sysmon/api/" "$NGINX_CONF"; then
-    python3 - "$NGINX_CONF" "$UID_NUM" "$PORT" <<'PY'
+echo "==> [5/7] 配置、校验并加载 Nginx 反代规则"
+python3 -I -B - "$BOOT_REGISTRATION" "$NGINX_CONF" "$PLUGIN" "$UID_NUM" "$PORT" \
+    "/run/lock/minas-plugin-restore.lock" <<'PYNGINX'
+from pathlib import Path
+import runpy
 import sys
-path, uid, port = sys.argv[1], sys.argv[2], sys.argv[3]
-block = f"""
-# === sysmon (auto-added) ===
-location ~ ^/plugin/u?{uid}/sysmon/api/ {{
-  rewrite ^/plugin/u?{uid}/sysmon/(api/.*)$ /$1 break;
-  proxy_pass http://127.0.0.1:{port};
-  proxy_set_header Host $host;
-  proxy_set_header X-Real-IP $remote_addr;
-  proxy_set_header X-Forwarded-Proto https;
-  proxy_http_version 1.1;
-  add_header Access-Control-Allow-Origin "*" always;
-  add_header Cache-Control "no-store";
-}}
-# === /sysmon ===
-"""
-with open(path) as f:
-    lines = f.readlines()
-out, inserted = [], False
-for line in lines:
-    if not inserted and "location /plugin" in line:
-        out.append(block)
-        inserted = True
-    out.append(line)
-if not inserted:
-    out.append(block)
-with open(path, "w") as f:
-    f.writelines(out)
-print("    已注入 nginx location")
-PY
-    nginx -t && nginx -s reload
-  else
-    echo "    sysmon 规则已存在，跳过"
-  fi
-fi
+
+module, config, plugin, uid, port, lock = sys.argv[1:]
+registration = runpy.run_path(module)
+with registration['restore_lock'](Path(lock)):
+    registration['ensure_nginx_route'](Path(config), plugin, uid, port)
+PYNGINX
 
 echo "==> [6/7] 重启持久化三层保险"
 echo "  ① 注册端口到 /etc/config/plugin ports 表"
@@ -179,43 +152,21 @@ if [ -f "${HOME_DIR}/scripts/control" ]; then
       PLUG_PORT_ALLOC="${PORT}" sh "${HOME_DIR}/scripts/control" postinstall
 fi
 
-if [ -f "$NGINX_CONF" ] && ! grep -q "sysmon/api/" "$NGINX_CONF"; then
+# 恢复失败仍排入后端启动，向调用方报告反代失败以便重试。
+nginx_rc=0
+if ! grep -qs "${PLUGIN}/api/" "$NGINX_CONF"; then
     sleep 3
-    python3 - "$NGINX_CONF" "$UID_N" "$PORT" <<'PY3'
+    python3 -I -B - "${BACKUP_DIR}/boot_registration.py" "$NGINX_CONF" "$PLUGIN" "$UID_N" "$PORT" <<'PYNGINX' || nginx_rc=1
+from pathlib import Path
+import runpy
 import sys
-path, uid, port = sys.argv[1], sys.argv[2], sys.argv[3]
-block = f"""
-# === sysmon (auto-added) ===
-location ~ ^/plugin/u?{uid}/sysmon/api/ {{
-  rewrite ^/plugin/u?{uid}/sysmon/(api/.*)$ /$1 break;
-  proxy_pass http://127.0.0.1:{port};
-  proxy_set_header Host $host;
-  proxy_set_header X-Real-IP $remote_addr;
-  proxy_set_header X-Forwarded-Proto https;
-  proxy_http_version 1.1;
-  add_header Access-Control-Allow-Origin "*" always;
-  add_header Cache-Control "no-store";
-}}
-# === /sysmon ===
-"""
-with open(path) as f:
-    lines = f.readlines()
-out, inserted = [], False
-for line in lines:
-    if not inserted and "location /plugin" in line:
-        out.append(block)
-        inserted = True
-    out.append(line)
-if not inserted:
-    out.append(block)
-with open(path, "w") as f:
-    f.writelines(out)
-print("restore: nginx location 已注入")
-PY3
-    nginx -t && nginx -s reload || echo "restore: nginx reload 失败（稍后可手动 reload）"
+
+module, config, plugin, uid, port = sys.argv[1:]
+runpy.run_path(module)['ensure_nginx_route'](Path(config), plugin, uid, port, restoring=True)
+PYNGINX
 fi
 systemctl --no-block start "${PLUGIN}.service"
-exit 0
+exit "$nginx_rc"
 RST
 sed -i "s/^UID_N=__NAS_UID__$/UID_N=${UID_NUM}/" "$PENDING_SNAPSHOT/restore.sh"
 chmod +x "$PENDING_SNAPSHOT/restore.sh"

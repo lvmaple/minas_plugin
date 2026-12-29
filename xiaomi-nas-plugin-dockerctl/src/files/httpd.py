@@ -82,6 +82,37 @@ def _compose_containers(name, yml_path):
     return containers
 
 
+def _remove_compose_containers(ids):
+    for action in ("stop", "rm"):
+        code, _, err = run_docker([action, *ids], timeout=60)
+        if code:
+            raise OSError(err or "容器清理失败")
+
+
+def _down_compose(name, yml_path, remove):
+    # Compose itself selects by project name. Even a plain down can affect
+    # a different config with the same project and service names.
+    code, paths, err = run_docker([
+        "ps", "-a", "--no-trunc", "--filter", "label=com.docker.compose.project=" + name,
+        "--format", '{{.Label "com.docker.compose.project.config_files"}}',
+    ])
+    if code:
+        raise OSError(err or "无法核对 Compose 项目配置")
+    if any(path != os.path.abspath(yml_path) for path in paths.splitlines()):
+        raise OSError("发现同名项目的容器配置路径不匹配，请检查项目归属")
+
+    args = ["down", "--remove-orphans"] if remove else ["down"]
+    code, out, err = _run_compose(_compose_cli(), name, yml_path, args, timeout=60)
+    if not code:
+        # A successful down can leave services dropped from the latest YAML.
+        remaining = _compose_containers(name, yml_path)
+        if remaining:
+            _remove_compose_containers(remaining)
+            if _compose_containers(name, yml_path):
+                raise OSError("仍有项目容器未移除，请检查后重新停止")
+    return code, out, err
+
+
 def _cleanup_failed_compose(name, yml_path, before=None):
     """Undo only new services from a failed up. Keep replacements of old services."""
     pending = yml_path + ".cleanup"
@@ -99,10 +130,7 @@ def _cleanup_failed_compose(name, yml_path, before=None):
             saved = {"ids": [cid for cid, service in current.items() if service not in saved["services"]]}
         ids = [cid for cid in saved["ids"] if cid in current]
         if ids:
-            for action in ("stop", "rm"):
-                code, _, err = run_docker([action, *ids], timeout=60)
-                if code:
-                    raise OSError(err or "容器清理失败")
+            _remove_compose_containers(ids)
     except OSError:
         with open(pending, "w", encoding="utf-8") as stream:
             json.dump(saved, stream)
@@ -432,7 +460,10 @@ def build_run_args(body):
 
     # volumes: [{"host": "/path", "container": "/path", "readonly": false}]
     for v in body.get("volumes") or []:
-        h, c = v.get("host"), v.get("container")
+        h = (v.get("host") or "").strip()
+        c = (v.get("container") or "").strip()
+        if bool(h) != bool(c):
+            return None, "挂载请同时填写主机路径和容器路径"
         if h and c:
             ro = ":ro" if v.get("readonly") else ""
             args += ["-v", f"{h}:{c}{ro}"]
@@ -459,7 +490,7 @@ def build_run_args(body):
         try:
             args += shlex.split(extra)
         except ValueError:
-            pass
+            return None, "额外参数格式错误，请检查引号和转义符"
 
     args.append(image)
     # command override
@@ -914,12 +945,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "project not found"}, 404); return
                 try:
                     _cleanup_failed_compose(proj, yml_path)
+                    code, out, err = _down_compose(proj, yml_path, action == "remove")
                 except (OSError, ValueError) as exc:
-                    self._json({"ok": False, "error": f"清理未完成，请检查容器：{exc}"}); return
-                args = ["down"]
-                if action == "remove":
-                    args.append("--remove-orphans")
-                code, out, err = _run_compose(_compose_cli(), proj, yml_path, args, timeout=60)
+                    code, out, err = 1, "", f"清理未完成，请检查容器：{exc}"
                 if action == "remove" and code == 0:
                     shutil.rmtree(proj_dir, ignore_errors=True)
             log_op("Compose " + action, proj, code == 0, err if code else "")

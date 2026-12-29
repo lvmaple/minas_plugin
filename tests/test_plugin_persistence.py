@@ -372,6 +372,43 @@ exit 1
             self.assertFalse((self.root / 'etc/systemd/system' / unit).exists())
         self.assertIn('daemon-reload', self.log.read_text().splitlines())
 
+    def test_motrix_failed_enable_rolls_back_only_a_newly_started_container(self):
+        self.assertEqual(self.restore('motrix').returncode, 0)
+        self.assertEqual(self.lifecycle('motrix', 'disable').returncode, 0)
+        marker = self.backup('motrix') / 'owner/inactive'
+        self.stub('systemctl', '''case "$1" in
+  restart|is-active) exit "$TEST_PROXY_RC" ;;
+esac
+exit 0''')
+        (self.root / 'data/docker/docker').write_text('''#!/bin/sh
+echo "docker $*" >> "$TEST_COMMANDS"
+case "$1" in
+  inspect) if [ -f "$TEST_COMMANDS.running" ]; then echo true; else echo false; fi ;;
+  start) touch "$TEST_COMMANDS.running" ;;
+  stop) rm -f "$TEST_COMMANDS.running" ;;
+  *) exit 1 ;;
+esac
+''')
+        running = self.root / 'commands.running'
+        self.assertNotEqual(self.lifecycle('motrix', 'enable', TEST_PROXY_RC='1').returncode, 0)
+        self.assertTrue(marker.is_dir())
+        self.assertFalse(running.exists())
+        # An already running server may also have been started independently.
+        running.touch()
+        self.log.write_text('')
+        self.assertNotEqual(self.lifecycle('motrix', 'enable', TEST_PROXY_RC='1').returncode, 0)
+        self.assertTrue(marker.is_dir())
+        self.assertTrue(running.exists())
+        self.assertNotIn('docker stop', self.log.read_text())
+        status = self.lifecycle('motrix', 'status', TEST_PROXY_RC='1')
+        self.assertNotEqual(status.returncode, 0)
+        self.assertNotEqual(status.stdout.strip(), 'running')
+        self.assertEqual(self.lifecycle('motrix', 'enable', TEST_PROXY_RC='0').returncode, 0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.lifecycle('motrix', 'status', TEST_PROXY_RC='0').stdout.strip(), 'running')
+        running.unlink()
+        self.assertNotEqual(self.lifecycle('motrix', 'status', TEST_PROXY_RC='0').returncode, 0)
+
     def test_motrix_stop_failure_is_reported_after_unit_cleanup(self):
         self.fail_motrix_stop()
         for action, state in (('disable', 'running'), ('postuninstall', 'offline')):
@@ -913,6 +950,61 @@ assert len(reply['files']) == 50000
                              env=dict(self.env, PCBACKUP_DATA=str(self.state)),
                              capture_output=True, text=True, timeout=15)
         self.assertEqual(out.returncode, 0, out.stderr)
+
+    def install_standard_package(self, plugin):
+        """Run all deployment stages, including the backend check and Nginx reload."""
+        deploy = self.root / 'packages' / plugin / 'deploy'
+        if not deploy.exists():
+            shutil.copytree(self.packaged_boot_registration.parent, deploy)
+            source = REPO / ('xiaomi-nas-plugin-' + plugin) / 'deploy' / DEPLOY[plugin]
+            (deploy / DEPLOY[plugin]).write_text(self.rewrite(source.read_text(encoding='utf-8')))
+        return subprocess.run(['sh', str(deploy / DEPLOY[plugin]), '1234'], cwd=self.root,
+                              env=self.env, capture_output=True, text=True, timeout=15)
+
+    def test_nginx_failure_reverts_only_current_rule_and_can_retry(self):
+        config = self.root / 'etc/config/plugin'
+        config.parent.mkdir(exist_ok=True)
+        config.write_text('{}')
+        self.stub('plugincenter', 'exit 1')
+        self.stub('nginx', 'echo "nginx $*" >> "$TEST_COMMANDS"\n[ "$1" != "$FAIL_NGINX" ]')
+        for operation in (self.install_standard_package, self.restore):
+            for plugin in DEPLOY:
+                with self.subTest(action=operation.__name__, plugin=plugin):
+                    initial = self.nginx.read_bytes()
+                    for fail in ('-t', '-s', ''):
+                        self.log.write_text('')
+                        self.env['FAIL_NGINX'] = fail
+                        out = operation(plugin)
+                        calls = [s for s in self.log.read_text().splitlines() if s.startswith('nginx ')]
+                        expected = ['nginx -t'] if fail == '-t' else ['nginx -t', 'nginx -s reload']
+                        self.assertEqual(calls, expected, out.stderr)
+                        if fail:
+                            self.assertNotEqual(out.returncode, 0)
+                            self.assertNotIn('部署完成', out.stdout)
+                            self.assertEqual(self.nginx.read_bytes(), initial)
+                        else:
+                            self.assertEqual(out.returncode, 0, out.stderr)
+                            route = f'location ~ ^/plugin/u?1234/{plugin}/api/'
+                            self.assertEqual(self.nginx.read_text().count(route), 1)
+                    if operation == self.install_standard_package:
+                        # A previous deploy may have written the rule without activating it.
+                        active = self.nginx.read_bytes()
+                        self.log.write_text('')
+                        out = operation(plugin)
+                        self.assertEqual(out.returncode, 0, out.stderr)
+                        self.assertIn('nginx -s reload', self.log.read_text())
+                        self.assertEqual(self.nginx.read_bytes(), active)
+            self.nginx.write_text('server {\n location /plugin { }\n}\n')
+
+    def test_boot_restore_before_nginx_start_stages_rule_and_queues_backend(self):
+        self.stub('systemctl', 'echo "$*" >> "$TEST_COMMANDS"\n[ "$1" != "is-active" ]')
+        self.stub('nginx', 'echo "nginx $*" >> "$TEST_COMMANDS"\n[ "$1" = "-t" ]')
+        out = self.restore('pcbackup')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('pcbackup/api/', self.nginx.read_text())
+        self.assertIn('nginx -t', self.log.read_text())
+        self.assertNotIn('nginx -s reload', self.log.read_text())
+        self.assertIn('--no-block start pcbackup.service', self.log.read_text())
 
     def test_four_plugins_restoring_together_keep_all_entries_and_routes(self):
         hook = self.root / 'hooks'

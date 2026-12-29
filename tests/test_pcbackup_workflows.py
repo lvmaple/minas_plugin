@@ -148,6 +148,82 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(plan["deleted"], [])
         self.assertEqual(original.read_bytes(), b"hello")
 
+    def test_destination_edit_keeps_old_files_out_of_new_deletion_plan(self):
+        old = self.seed("report.doc")
+        self.seed("excluded.txt")
+        backend.manifest_exclude(self.job, ["excluded.txt"])
+        backend.compact_manifest(self.job)
+        self.seed("journal-only.txt")
+        target = self.root / "pool/new"
+        target.mkdir()
+        for name in ("report.doc", "journal-only.txt", "excluded.txt"):
+            (target / name).write_bytes(b"unrelated")
+        self.assertEqual(backend.update_job(self.job["id"], {"dest_sub": "new"})[0], 200)
+        self.job = backend.load_jobs()[self.job["id"]]
+        self.assertEqual(backend.job_summary(self.job)["files"], 0)
+        backend._MANIFEST_CACHE.clear()
+        plan = self.scan([{"p": "keep", "m": self.mtime, "s": 5}])
+        self.assertEqual((plan["deleted"], plan["excluded_kept"]), ([], 0))
+        info = self.checkpoint(plan)
+        paths = ["report.doc", "journal-only.txt"]
+        code, result = self.request("deleted", {"generation": info["generation"], "mode": "delete", "paths": paths})
+        self.assertEqual((code, [r["status"] for r in result]), (200, ["ignored"] * 2))
+        self.assertEqual(old.read_bytes(), b"hello")
+        for name in paths:
+            self.assertEqual((target / name).read_bytes(), b"unrelated")
+
+    def test_mirror_recovers_only_its_own_job_after_recreation(self):
+        self.seed("original.txt")
+        backend.compact_manifest(self.job)
+        self.assertEqual(backend.delete_job(self.job["id"], False)[0], 200)
+        for index in range(2):
+            code, result = backend.create_job({"name": "new", "dest_sub": "backup"})
+            self.assertEqual(code, 200)
+            self.job = backend.load_jobs()[result["id"]]
+            self.assertEqual(backend.job_summary(self.job)["files"], 0)
+            self.assertEqual(self.scan([])["deleted"], [])
+            self.seed("now.txt")
+            backend.compact_manifest(self.job)
+            # Remove local copies to exercise recovery from the data directory alone.
+            Path(backend.manifest_paths(self.job)[0]).unlink()
+            for path in Path(backend.runs_dir(self.job)).glob("*"):
+                path.unlink()
+            backend._MANIFEST_CACHE.clear()
+            self.assertEqual(set(backend.load_manifest(self.job)["files"]), {"now.txt"})
+            self.assertEqual(backend.delete_job(self.job["id"], False)[0], 200)
+        self.assertTrue((self.root / "pool/backup/original.txt").is_file())
+
+    def test_confirmed_source_change_starts_a_fresh_manifest_even_for_same_leaf(self):
+        old = self.seed("report.doc")
+        self.scan([{"p": "report.doc", "s": 5, "m": self.mtime}])
+        code, result = backend.update_job(self.job["id"], {
+            "pc_path": r"E:\docs", "expected_pc_path": r"D:\docs", "reset_source_manifest": True})
+        self.assertEqual(code, 200, result)
+        self.job = backend.load_jobs()[self.job["id"]]
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(self.scan([])["deleted"], [])
+        self.assertEqual(old.read_bytes(), b"hello")
+        self.seed("new.txt")
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(self.scan([])["deleted"], ["new.txt"])
+
+    def test_parent_child_conflict_on_create_edit_and_legacy_writes(self):
+        original = self.seed("child/report.txt")
+        self.assertEqual(backend.create_job({"name": "child", "dest_sub": "backup/child"})[0], 409)
+        code, result = backend.create_job({"name": "neighbor", "dest_sub": "backup2/sub"})
+        self.assertEqual(code, 200)
+        self.assertEqual(backend.create_job({"name": "parent", "dest_sub": "backup2"})[0], 409)
+        self.assertEqual(backend.update_job(result["id"], {"dest_sub": "backup/child"})[0], 409)
+        plan = self.scan([])
+        self.checkpoint(plan)
+        jobs = backend.load_jobs()
+        jobs[result["id"]]["destination"] = str(original.parent)
+        backend.save_jobs(jobs)
+        self.assertEqual(self.request("deleted", {"generation": plan["generation"],
+                                                 "paths": plan["deleted"], "mode": "del"})[0], 409)
+        self.assertEqual(backend.build_plan(jobs[result["id"]], {"folder": "docs", "files": []})[0], 409)
+        self.assertEqual(original.read_bytes(), b"hello")
+
     def test_legacy_shared_destination_blocks_scan_and_pending_writes_until_edited(self):
         original = self.seed("first-PC.txt")
         plan = self.scan([])
