@@ -207,6 +207,86 @@ class WorkflowTests(unittest.TestCase):
         backend._MANIFEST_CACHE.clear()
         self.assertEqual(self.scan([])["deleted"], ["new.txt"])
 
+    def test_switch_same_leaf_uploads_changed_bytes_even_within_adoption_tolerance(self):
+        target = self.seed("config.txt", b"mode=A")
+        old_only = self.seed("old.txt")
+        backend.compact_manifest(self.job)
+        source = self.root / "other/docs/config.txt"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"mode=B")
+        stamp = (self.mtime + 1000) * 1000000
+        os.utime(source, ns=(stamp, stamp))
+        files = [{"p": source.name, "s": source.stat().st_size, "m": source.stat().st_mtime_ns // 1000000}]
+
+        code, result = backend.update_job(self.job["id"], {
+            "pc_path": r"E:\docs", "expected_pc_path": r"D:\docs", "reset_source_manifest": True})
+        self.assertEqual(code, 200, result)
+        self.job = backend.load_jobs()[self.job["id"]]
+        backend._MANIFEST_CACHE.clear()
+        plan = self.scan(files)
+        self.assertEqual((plan["upload"], plan["adopted"], plan["deleted"]), ([["config.txt", 6]], 0, []))
+        info = self.checkpoint(plan)
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "partial")
+        self.assertEqual(target.read_bytes(), b"mode=A")
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(backend.resume_status(self.job)[1]["plan"]["upload"], [["config.txt", 6]])
+        self.native(source.name, source.read_bytes(), files[0]["m"])
+        self.assertEqual(backend.finish_run(self.job, self.stats(info, uploaded=1))[1]["status"], "ok")
+        self.assertEqual(target.read_bytes(), b"mode=B")
+        self.assertTrue(old_only.is_file())
+        backend._MANIFEST_CACHE.clear()
+        again = self.scan(files)
+        self.assertEqual((again["skipped"], again["upload"], again["deleted"]), (1, [], []))
+
+    def test_source_switch_only_blocks_adopting_previously_managed_files(self):
+        code, created = backend.create_job({"name": "another", "dest_sub": "another", "pc_path": r"D:\docs"})
+        self.assertEqual(code, 200, created)
+        self.job = backend.load_jobs()[created["id"]]
+        managed = self.seed("managed.txt")
+        unrelated = managed.with_name("unmanaged.txt")
+        unrelated.write_bytes(b"hello")
+        os.utime(unrelated, ns=(self.mtime * 1000000,) * 2)
+        files = [{"p": p.name, "s": 5, "m": self.mtime} for p in (managed, unrelated)]
+        for path in (r"E:\docs", r"F:\docs"):
+            code, result = backend.update_job(self.job["id"], {"pc_path": path, "reset_source_manifest": True})
+            self.assertEqual(code, 200, result)
+            self.job = backend.load_jobs()[self.job["id"]]
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(self.scan([])["deleted"], [])
+        backend._MANIFEST_CACHE.clear()
+        plan = self.scan(files)
+        self.assertEqual((plan["upload"], plan["adopted"]), ([["managed.txt", 5]], 1))
+        self.assertEqual(plan["excluded_kept"], 0)
+
+    def test_browser_folder_change_cannot_adopt_old_source_after_rescan(self):
+        target = self.seed("report.doc")
+        files = [{"p": target.name, "s": 5, "m": self.mtime + 1000}]
+        self.assertEqual(backend.build_plan(self.job, {"folder": "other", "files": files})[0], 409)
+        plan = self.scan(files, folder="other", confirm=True)
+        self.assertEqual((plan["upload"], plan["adopted"]), ([["report.doc", 5]], 0))
+        backend._MANIFEST_CACHE.clear()
+        retry = self.scan(files, folder="other")
+        self.assertEqual((retry["upload"], retry["adopted"]), ([["report.doc", 5]], 0))
+        self.assertEqual(target.read_bytes(), b"hello")
+
+    def test_source_switch_preserves_upload_requirement_in_mirror_without_inheriting_deletions(self):
+        old = self.seed("old.txt")
+        excluded = self.seed("excluded.txt")
+        backend.manifest_exclude(self.job, [excluded.name])
+        code, result = backend.update_job(self.job["id"], {"pc_path": r"E:\docs", "reset_source_manifest": True})
+        self.assertEqual(code, 200, result)
+        self.job = backend.load_jobs()[self.job["id"]]
+        backend.compact_manifest(self.job)
+        Path(backend.manifest_paths(self.job)[0]).unlink()
+        for path in Path(backend.runs_dir(self.job)).glob("*"):
+            path.unlink()
+        backend._MANIFEST_CACHE.clear()
+        plan = self.scan([{"p": excluded.name, "s": 5, "m": self.mtime}])
+        self.assertEqual((plan["upload"], plan["adopted"]), ([[excluded.name, 5]], 0))
+        self.assertEqual((plan["deleted"], plan["excluded_kept"]), ([], 0))
+        self.assertEqual(backend.prune_excluded(self.job)[1]["removed"], 0)
+        self.assertTrue(old.is_file() and excluded.is_file())
+
     def test_folder_change_warning_distinguishes_overwrites_from_deletions(self):
         self.seed("report.txt")
         code, warning = backend.build_plan(self.job, {"folder": "other", "files": []})

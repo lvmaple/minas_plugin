@@ -382,6 +382,11 @@ def _apply_line(m, ln):
     {"op":"up","p":rel,"s","m","t"[,"adopted"]} / {"op":"del","p"}
     {"op":"excl","p"} / {"op":"excl_clear"} / {"op":"meta","folder"}"""
     op = ln.get("op")
+    if op == "source_switch":
+        # 旧版无标识任务会枚举所有日志，不能读入尚未发布的新清单。
+        if ln["manifest_id"] == m.get("manifest_id"):
+            m["previous_source"] = dict.fromkeys(ln["paths"], True)
+        return
     if op == "meta":
         m["folder"] = ln.get("folder", m.get("folder", ""))
         return
@@ -407,6 +412,8 @@ def _apply_line(m, ln):
             if "disk_mtime_ms" in ln:
                 ent["disk_mtime_ms"] = ln["disk_mtime_ms"]
         files[p] = ent
+        if "previous_source" in m:
+            m["previous_source"].pop(p, None)
         if p in excl:
             excl.remove(p)
     elif op == "del":
@@ -461,6 +468,30 @@ def _empty_manifest(job, folder=""):
             "files": {}, "excluded": []}
 
 
+def _previous_source_paths(manifest):
+    # 仅保留不能按大小和时间认领的路径，不继承删除或清理权限。
+    # 连续切换、取消或重扫后，尚未由新来源写入的旧文件仍需保护。
+    return set().union(manifest.get("previous_source", ()), manifest["files"], manifest["excluded"])
+
+
+def _switch_job_manifest(job, old_job):
+    """在任务锁内先写新清单的首条日志，随后由 save_jobs 发布清单标识。"""
+    jid = job["id"]
+    job["manifest_id"] = uuid.uuid4().hex
+    _RUN_CURRENT.pop(jid, None)
+    if job["destination"] == old_job["destination"]:
+        paths = _previous_source_paths(load_manifest(old_job))
+        if paths:
+            try:
+                _run_append(job, [{"op": "source_switch", "manifest_id": job["manifest_id"],
+                                   "paths": list(paths)}])
+            finally:
+                # 若后续配置保存失败，旧任务仍须写入自己的日志。
+                _RUN_CURRENT.pop(jid, None)
+    _MANIFEST_CACHE.pop(jid, None)
+    _SCAN_STATE.pop(jid, None)
+
+
 def load_manifest(job):
     """账本 = 主档（上次压实结果）+ 未折叠运行日志，折叠为内存 dict。
     返回缓存里的同一个 dict；改动请走 manifest_* 助手（追加日志行）。"""
@@ -477,10 +508,10 @@ def load_manifest(job):
         # 只有主档缺失/损坏/真全空（folder、excluded 也空）才回退镜像，
         # 否则陈旧镜像会复活旧目录条目或丢掉 excluded 列表
         if (m is None or (not m.get("files") and not m.get("folder")
-                          and not m.get("excluded"))) and mirror_path:
+                          and not m.get("excluded") and not m.get("previous_source"))) and mirror_path:
             m2 = _load_json(mirror_path, None)
             # 任务列表也会加载清单。共享目录中的镜像无法归属，不能缓存到另一任务。
-            if (m2 and m2.get("manifest_id") == manifest_id and m2.get("files")
+            if (m2 and m2.get("manifest_id") == manifest_id and (m2.get("files") or m2.get("previous_source"))
                     and not _destination_conflict(load_jobs(), job["destination"], job["id"])):
                 m = m2
         if m is None:
@@ -566,6 +597,7 @@ def manifest_reset(job, folder):
     残存日志也不会被重放到错误的主档上。"""
     with _job_lock(job["id"]):
         m = _empty_manifest(job, folder)
+        m["previous_source"] = dict.fromkeys(_previous_source_paths(load_manifest(job)), True)
         _RUN_CURRENT.pop(job["id"], None)
         for name in _run_list_all(job):
             p = os.path.join(runs_dir(job), name)
@@ -1262,6 +1294,7 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
         upload, skipped, repaired, adopted = [], 0, 0, 0
         adopted_entries = []
         mfiles = manifest["files"]
+        previous_source = manifest.get("previous_source", {})
         for rel, (s, m) in incoming.items():
             me = mfiles.get(rel)
             disk = snapshot.get(rel)
@@ -1274,7 +1307,7 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
             disk_matches = bool(disk is not None and disk[0] == s and abs(disk[1] - disk_mtime) <= 1)
             if unchanged and disk_matches:
                 skipped += 1
-            elif (not me) and disk is not None:
+            elif not me and disk is not None and rel not in previous_source:
                 # 认领：NAS 上已有同名且大小+修改时间一致的文件（别的途径同步来的），
                 # 直接登记进清单库，不再重传
                 ds, dm = disk
@@ -2150,13 +2183,9 @@ def update_job(jid, body):
                     record = None
                 _bind_legacy_resume(old_job, record, _native_generation(old_job))
                 _rotate_native_generation(job)
-            if (job["destination"] != old_job["destination"] or
-                    (body.get("reset_source_manifest") is True and job.get("pc_path") != old_job.get("pc_path"))):
-                # 标识随配置原子发布。旧目录的日志、排除记录和恢复镜像都不属于新清单。
-                job["manifest_id"] = uuid.uuid4().hex
-                _MANIFEST_CACHE.pop(jid, None)
-                _RUN_CURRENT.pop(jid, None)
-                _SCAN_STATE.pop(jid, None)
+                if (job["destination"] != old_job["destination"] or
+                        (body.get("reset_source_manifest") is True and job.get("pc_path") != old_job.get("pc_path"))):
+                    _switch_job_manifest(job, old_job)
         if job != old_job:
             save_jobs(jobs)
     return 200, "ok"
