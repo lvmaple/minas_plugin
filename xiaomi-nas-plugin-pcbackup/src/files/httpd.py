@@ -878,9 +878,23 @@ def start_resume(job, body):
         return resume_status(job)
 
 
+def _plan_type_archives(upload, directories, snapshot, previous_source):
+    """保留与新文件同名的目录，以及切换来源后挡住新目录的旧文件。"""
+    conflicts = {rel for rel, _ in upload if rel in directories}
+    if previous_source:
+        for rel, _ in upload:
+            parent = rel.rpartition("/")[0]
+            while parent and parent not in directories:
+                if parent in previous_source and parent in snapshot:
+                    conflicts.add(parent)
+                    break
+                parent = parent.rpartition("/")[0]
+    return {rel: rel + "." + uuid.uuid4().hex[:8] + DEL_SUFFIX for rel in sorted(conflicts)}
+
+
 @_job_operation(exclusive=True)
 def prepare_type_conflicts(job, run_id):
-    """Preserve a directory before a planned file replaces it, once per run.
+    """Preserve a conflicting file or directory once per run.
 
     The archive names are persisted with the plan before any rename. Retrying
     after a lost response or process restart also finishes exclusion bookkeeping.
@@ -892,17 +906,22 @@ def prepare_type_conflicts(job, run_id):
     with _job_lock(job["id"]):
         manifest = load_manifest(job)
         lines = []
-        for rel, archive_rel in record.get("type_archives", {}).items():
+        # 用保存的上传计划判断冲突方向，重试时不能把已建好的新目录再次移走。
+        archives = record.get("type_archives", {})
+        old_directories = {rel for rel, _, _ in record["files"] if rel in archives}
+        for rel, archive_rel in archives.items():
             source = safe_join(job["destination"], rel)
             target = safe_join(job["destination"], archive_rel)
             if source is None or target is None:
-                return 400, "目录保留路径非法"
-            if os.path.isdir(source):
+                return 400, "归档路径非法"
+            old_directory = rel in old_directories
+            needs_archive = os.path.isdir(source) if old_directory else os.path.isfile(source)
+            if needs_archive:
                 if os.path.lexists(target):
-                    return 409, "保留目录已被占用，请重新扫描"
+                    return 409, "归档路径已被占用，请重新扫描"
                 os.rename(source, target)
                 archived += 1
-            if os.path.isdir(target) and any(p.startswith(rel + "/") for p in manifest["excluded"]):
+            if old_directory and os.path.isdir(target) and any(p.startswith(rel + "/") for p in manifest["excluded"]):
                 lines.append({"op": "excl_move", "source": rel, "target": archive_rel})
         if lines:
             _run_append(job, lines)
@@ -1341,8 +1360,7 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
             "deleted": sorted(rel for rel in manifest["files"] if rel not in incoming),
             "excluded_kept": len(manifest.get("excluded") or []),
             "prune_excluded": prune,
-            "type_archives": {rel: rel + "." + uuid.uuid4().hex[:8] + DEL_SUFFIX
-                              for rel, _ in upload if rel in directories},
+            "type_archives": _plan_type_archives(upload, directories, snapshot, previous_source),
         }
         st["phase"] = "done"
     except Exception as e:

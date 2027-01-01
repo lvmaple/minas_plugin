@@ -1242,11 +1242,11 @@
     }
     if (Object.keys(plan.type_archives || {}).length) {
       chain = chain.then(function () {
-        setProgress("整理目标目录…", "保留同名旧目录，再继续上传");
+        setProgress("整理目标目录…", "先将冲突的旧文件或目录改名保留，再继续上传");
         return withRetry(function () {
           return api("POST", "api/jobs/" + job.id + "/prepare-paths",
             { run_id: state.resumeRunId, generation: generation });
-        }, "保留旧目录");
+          }, "保留旧文件或目录");
       });
     }
     // Prepare every acknowledged batch before starting native workers.

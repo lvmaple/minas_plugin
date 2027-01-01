@@ -605,6 +605,27 @@ test('type conflicts are preserved before directory batches or native uploads', 
   assert.equal(h.nodes.get('runPhase').textContent, '完成');
 });
 
+test('source switch waits for the old file to be archived before creating its replacement directory', async () => {
+  let completeArchive;
+  const h = harness({ delMode: 'delete', fetch: (url, opt, response) => {
+    if (url.endsWith('/prepare-paths')) return new Promise(resolve => {
+      completeArchive = () => resolve(response({ code: 0, data: { archived: 1 } }));
+    });
+  } });
+  Object.assign(h.state, { job, sourcePath: 'E:\\docs', resumeRunId: 'saved',
+    plan: { generation, upload: [['assets/a.txt', 5]], deleted: [], upload_bytes: 5,
+      type_archives: { assets: 'assets.12345678.del' } },
+    fileMap: { 'assets/a.txt': { ...entry, abs: 'E:\\docs\\assets\\a.txt' } } });
+  h.runUploadActive(); await until(() => completeArchive);
+  const sent = suffix => h.requests.some(r => r.url.endsWith(suffix));
+  assert.ok(!sent('/mkdirs') && !sent('/native-upload'));
+  completeArchive();
+  await until(() => h.native.length === 1);
+  assert.ok(sent('/mkdirs') && !sent('/deleted'));
+  h.native[0].done({}); await until(() => !h.state.running);
+  assert.equal(h.nodes.get('runPhase').textContent, '完成');
+});
+
 test('cancelling type preparation settles without starting native uploads', async () => {
   const h = harness({ fetch: (url) => {
     if (url.endsWith('/prepare-paths')) return new Promise(() => {});
