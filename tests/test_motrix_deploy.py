@@ -88,6 +88,48 @@ class MotrixPatchTests(unittest.TestCase):
                            if not p.name.startswith('window-chrome-motrix-'))
         self.assertIn('/api/' + '1' * 64, assets)
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is required to check the deployed connection notice')
+    def test_connection_error_hides_ticket_and_clears_on_successful_retry(self):
+        result = self.run_patch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        script = r"""
+const assert = require('node:assert/strict');
+const html = require('node:fs').readFileSync(process.argv[1], 'utf8');
+const source = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g))
+    .find(match => match[1].includes('motrix-connection-detail'))[1];
+let box;
+const document = {
+    getElementById(id) { return box?.id === id ? box : null; },
+    createElement() { return {style: {}, remove() { box = null; }}; },
+    body: {append(element) { box = element; }}
+};
+const url = '/plugin/1234/motrix/api/' + '0'.repeat(64) + '/rpc/auth/status';
+const replies = [{ok:false, status:503}, {ok:true}, {ok:true}, new Error(url), {ok:true}];
+const window = {async fetch() {
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return reply;
+}};
+new Function('document', 'window', 'location', source)(document, window, {href:url});
+(async () => {
+    assert.equal((await window.fetch(url)).status, 503);
+    assert.match(box.textContent, /503/);
+    assert.doesNotMatch(box.textContent, /plugin\/1234|0{64}/);
+    await window.fetch('/other');
+    assert.ok(box);
+    await window.fetch({url});
+    assert.equal(box, null);
+    await assert.rejects(window.fetch(url));
+    assert.ok(box.textContent);
+    assert.doesNotMatch(box.textContent, /plugin\/1234|0{64}/);
+    await window.fetch(url);
+    assert.equal(box, null);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+        result = subprocess.run(['node', '-e', script, str(self.ui / 'index.html')], capture_output=True,
+                                text=True, encoding='utf-8', timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(shutil.which('node'), 'Node is required to run the patched file list')
     def test_file_list_never_turns_a_multifile_task_into_one_download(self):
         result = self.run_patch()

@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -36,6 +37,64 @@ class DockerStatusTests(unittest.TestCase):
         request = Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with urlopen(request, timeout=5) as response:
             return json.load(response)
+
+    def test_run_by_image_id_passes_full_id_to_docker(self):
+        image = "sha256:" + "b" * 64
+        with patch.object(backend, "run_docker", return_value=(0, "abc", "")) as run, \
+                patch.object(backend, "log_op"):
+            self.assertTrue(self.post("deploy/run", image=image)["ok"])
+            run.assert_called_once_with(["run", "-d", image], timeout=60)
+
+    def test_run_rejects_partial_mounts_and_invalid_arguments_before_starting_a_container(self):
+        with patch.object(backend, "run_docker", return_value=(0, "abc", "")) as run, \
+                patch.object(backend, "log_op"):
+            for body, message in [
+                ({"volumes": [{"host": "/data"}]}, "挂载"),
+                ({"volumes": [{"host": " ", "container": "/app"}]}, "挂载"),
+                ({"extra": '--label "missing'}, "额外参数"),
+                ({"extra": "--label dangling\\"}, "额外参数"),
+                ({"command": "/bin/sh -c 'echo incomplete"}, "启动命令"),
+                ({"command": "echo dangling\\"}, "启动命令"),
+            ]:
+                with self.subTest(body=body):
+                    with self.assertRaises(HTTPError) as failure:
+                        self.post("deploy/run", image="demo:local", **body)
+                    self.assertEqual(failure.exception.code, 400)
+                    self.assertIn(message, json.load(failure.exception)["error"])
+            run.assert_not_called()
+            result = self.post("deploy/run", image="demo:local", volumes=[
+                {}, {"host": " /data ", "container": "/app", "readonly": True}
+            ], extra='--label "name=two words"', command='/bin/sh -c "echo two words"')
+            self.assertTrue(result["ok"])
+            run.assert_called_once_with(["run", "-d", "-v", "/data:/app:ro",
+                                         "--label", "name=two words", "demo:local",
+                                         "/bin/sh", "-c", "echo two words"], timeout=60)
+
+    @unittest.skipIf(os.name == "nt", "shell helper requires Linux or WSL")
+    def test_proxy_helper_reports_missing_pinned_image_without_pulling_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "skopeo-container"
+            helper.write_text((SOURCE.parents[2] / "scripts/skopeo-container").read_text(encoding="utf-8"))
+            docker = Path(tmp) / "docker"
+            docker.write_text('#!/bin/sh\necho "$*" >> "$CALLS"\n'
+                              'if [ "$1" = image ]; then exit "$INSPECT_STATUS"; fi\n')
+            docker.chmod(0o755)
+            calls = Path(tmp) / "calls"
+            env = dict(os.environ, DOCKER_BIN=str(docker), CALLS=str(calls))
+            result = subprocess.run(["sh", str(helper), "copy"], env=dict(env, INSPECT_STATUS="1"),
+                                    capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Skopeo", result.stderr)
+            inspect, = calls.read_text().splitlines()
+            self.assertTrue(inspect.startswith("image inspect quay.io/skopeo/stable@sha256:"))
+            image = inspect.split()[-1]
+            self.assertIn(image, result.stderr)
+            calls.write_text("")
+            subprocess.run(["sh", str(helper), "copy"], env=dict(env, INSPECT_STATUS="0"), check=True)
+            checked, run = calls.read_text().splitlines()
+            self.assertEqual(checked, inspect)
+            self.assertIn("run --rm --pull=never", run)
+            self.assertIn(image + " copy", run)
 
     def test_image_removal_preserves_the_requested_tag_or_id_and_legacy_route(self):
         with patch.object(backend, "run_docker", return_value=(0, "removed", "")) as run, \

@@ -126,6 +126,61 @@ function selectionHarness(options = {}) {
   } });
 }
 
+test('cancelling a native source switch keeps the saved path and pending backup', async () => {
+  const h = selectionHarness({ fetch(url, opt, response) {
+    if (url.includes('/resume?')) return Promise.resolve(response({ code: 0, data: {
+      phase: 'done', result: { run_id: 'pending', source_path: 'D:\\docs', source_kind: 'native',
+        plan: { deleted: [], previous_uploaded: 1 }, files: [] }
+    } }));
+  } });
+  h.bind();
+  h.state.job = { ...job, exclude: [], pc_path: 'D:\\docs', resume_available: true };
+  h.bridge.getPcFileList = (input, progress, done) => done({ files: [] });
+  h.nodes.get('btnResumeFresh').events.click();
+  h.nativePick('E:\\work'); await flush();
+  assert.equal(h.requests.length, 0);
+  assert.match(h.nodes.get('askText').textContent, /D:\\docs.*E:\\work/);
+  h.nodes.get('askNo').onclick(); await flush();
+  assert.equal(h.state.job.pc_path, 'D:\\docs');
+  assert.equal(h.nodes.get('npPickPath').value, 'D:\\docs');
+  assert.equal(h.requests.some(r => r.opt.method === 'PATCH' || r.url.endsWith('/scan')), false);
+  assert.equal(h.state.resumeInfo.run_id, 'pending');
+  assert.equal(h.nodes.get('stepResume').hidden, false);
+});
+
+test('same-name folders on different drives require confirmation before resetting the source manifest', async () => {
+  const h = selectionHarness();
+  h.state.job = { ...job, exclude: [], pc_path: 'D:\\docs' };
+  h.bridge.getPcFileList = (input, progress, done) => done({ files: [] });
+  h.nativePick('E:\\docs'); await flush();
+  assert.equal(h.requests.length, 0);
+  assert.match(h.nodes.get('askText').textContent, /D:\\docs.*E:\\docs/);
+  assert.match(h.nodes.get('askText').textContent, /相同相对路径.*覆盖/);
+  h.nodes.get('askOk').onclick(); await flush();
+  assert.equal(h.requests[0].opt.method, 'PATCH');
+  const body = JSON.parse(h.requests[0].opt.body);
+  assert.equal(body.pc_path, 'E:\\docs');
+  assert.equal(body.expected_pc_path, 'D:\\docs');
+  assert.equal(body.reset_source_manifest, true);
+  assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 1);
+  assert.equal(h.nodes.get('askModal').hidden, true);
+});
+
+test('the first native pick and an equivalent path never request a manifest reset', async () => {
+  const h = selectionHarness();
+  h.state.job = { ...job, exclude: [] };
+  h.bridge.getPcFileList = (input, progress, done) => done({ files: [] });
+  h.nativePick('D:\\docs'); await flush();
+  h.nativePick('D:/docs/'); await flush();
+  assert.equal(h.nodes.has('askModal'), false);
+  const patches = h.requests.filter(r => r.opt.method === 'PATCH').map(r => JSON.parse(r.opt.body));
+  assert.equal(patches.length, 2);
+  for (const body of patches) {
+    assert.equal(body.pc_path, 'D:\\docs');
+    assert.equal(body.reset_source_manifest, undefined);
+  }
+});
+
 test('a late directory selection cannot replace the latest source or plan', async () => {
   const h = selectionHarness(), callbacks = {};
   h.state.job = { ...job, exclude: [], pc_path: 'D:\\old' };
@@ -133,10 +188,42 @@ test('a late directory selection cannot replace the latest source or plan', asyn
   h.nativePick('D:\\docs'); h.nativePick('E:\\docs');
   callbacks['E:\\docs']({ files: [{ fullPath: 'E:\\docs\\new.txt', size: 5 }] }); await flush();
   callbacks['D:\\docs']({ files: [{ fullPath: 'D:\\docs\\old.txt', size: 5 }] }); await flush();
+  h.nodes.get('askOk').onclick(); await flush();
   assert.equal(h.state.sourcePath, 'E:\\docs');
   assert.equal(h.state.entries[0].rel, 'new.txt');
   assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 1);
   assert.equal(h.requests.filter(r => r.opt.method === 'PATCH').length, 1);
+});
+
+test('back during directory listing prevents a late source save and replacement scan', async () => {
+  let listed;
+  const h = selectionHarness();
+  h.bind();
+  h.state.job = { ...job, pc_path: 'D:\\docs', resume_available: true };
+  h.nodes.get('btnResumeFresh').events.click();
+  h.bridge.getPcFileList = (input, progress, done) => { listed = done; };
+  h.nativePick('D:\\docs');
+  h.nodes.get('btnBackJobs').events.click();
+  listed({ files: [{ fullPath: 'D:\\docs\\new.txt', size: 5 }] });
+  await flush();
+  assert.equal(h.nodes.get('view-jobs').hidden, false);
+  assert.equal(h.requests.some(r => r.opt.method === 'PATCH' || r.url.endsWith('/scan')), false);
+});
+
+test('back stops polling the previous scan and is ignored during an upload', async () => {
+  const h = selectionHarness({ noBridge: true });
+  h.bind(); h.openBackup(job);
+  h.onPicked([browserFile()], 'docs'); await flush();
+  const polls = () => h.requests.filter(r => r.url.includes('/scan-status')).length;
+  assert.equal(polls(), 1);
+  h.nodes.get('btnBackJobs').events.click();
+  h.clock.tick(1000); await flush();
+  assert.equal(polls(), 1);
+  h.openBackup(job);
+  h.state.running = true;
+  h.nodes.get('btnBackJobs').events.click();
+  assert.equal(h.nodes.get('view-backup').hidden, false);
+  assert.equal(h.state.job, job);
 });
 
 test('the latest selection wins even when an earlier source PATCH is already in flight', async () => {
@@ -157,12 +244,27 @@ test('the latest selection wins even when an earlier source PATCH is already in 
   h.state.job = { ...job, exclude: [], pc_path: serverPath };
   h.bridge.getPcFileList = (input, progress, done) => done({ files: [{ fullPath: input.pcPath + '\\a.txt', size: 5 }] });
   h.nativePick('D:\\docs'); await flush();
-  h.nativePick('E:\\docs'); await flush(); await flush();
+  h.nodes.get('askOk').onclick(); await flush();
+  h.nativePick('E:\\docs'); await flush();
+  h.nodes.get('askOk').onclick(); await flush();
+  assert.match(h.nodes.get('askText').textContent, /D:\\docs.*E:\\docs/);
+  assert.equal(latestPatches, 1);
+  h.nodes.get('askOk').onclick(); await flush();
   oldAck(); await flush();
   assert.equal(serverPath, 'E:\\docs');
   assert.equal(h.state.sourcePath, 'E:\\docs');
   assert.equal(latestPatches, 2);
   assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 1);
+});
+
+test('brackets in a custom exclusion match a literal prefix and not a character set', async () => {
+  const h = selectionHarness({ noBridge: true });
+  h.state.job = { ...job, exclude: ['[draft]*'] };
+  const paths = ['[draft]note.txt', 'sub/[draft]memo.txt', 'draft.txt', 'sub/report.txt'];
+  h.onPicked(paths.map(p => ({ webkitRelativePath: 'docs/' + p, size: 5, lastModified: 1000 })), 'docs');
+  await flush();
+  const scan = JSON.parse(h.requests.find(r => r.url.endsWith('/scan')).opt.body);
+  assert.deepEqual(scan.files.map(f => f.p), ['draft.txt', 'sub/report.txt']);
 });
 
 test('a late browser filtering batch cannot overwrite a newer selection', async () => {
@@ -186,6 +288,7 @@ test('selecting the original source sends a newer confirmation before a delayed 
   h.state.job = { ...job, exclude: [], pc_path: 'D:\\docs' };
   h.bridge.getPcFileList = (input, progress, done) => done({ files: [{ fullPath: input.pcPath + '\\a.txt', size: 5 }] });
   h.nativePick('E:\\docs'); await flush();
+  h.nodes.get('askOk').onclick(); await flush();
   h.nativePick('D:\\docs'); await flush();
   const bodies = h.requests.filter(r => r.opt.method === 'PATCH').map(r => JSON.parse(r.opt.body));
   assert.equal(bodies.length, 2);
@@ -220,11 +323,80 @@ test('Node reader uses size and timestamp from the same stat after listing a gro
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('Node reader rejects changed sources before uploading or committing a saved part', async t => {
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcbackup-check-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'a.txt');
+  for (const scenario of ['before upload', 'during upload', 'complete part', 'unchanged part']) {
+    const resume = scenario.endsWith('part');
+    const h = selectionHarness({ fetch(url, opt, response) {
+      if (url.includes('/part?')) return Promise.resolve(response({ code: 0, data: { size: 5 } }));
+      if (url.endsWith('/finish')) return Promise.resolve(response({ code: 0, data: {
+        phase: 'done', result: { status: JSON.parse(opt.body).failed ? 'partial' : 'ok' }
+      } }));
+    } });
+    fs.writeFileSync(file, 'hello');
+    const mtime = Math.floor(fs.statSync(file).mtimeMs);
+    h.setPcFs(fs);
+    h.bridge.getPcFileStats = (input, done) => done(fs.statSync(file));
+    Object.assign(h.state, { job, sourcePath: dir, resumeRunId: 'node-run', isResuming: resume,
+      fileMap: { 'a.txt': { abs: file, size: 5, mtime } },
+      plan: { generation, upload: [['a.txt', 5]], deleted: [], upload_bytes: 5, skipped: 0 } });
+    if (scenario === 'before upload') fs.writeFileSync(file, 'changed_data');
+    if (scenario === 'complete part') fs.utimesSync(file, 1000, 1000);
+    h.runUploadActive();
+    for (let i = 0; i < 100 && h.state.running && !h.xhrs.length; i++) await new Promise(setImmediate);
+    assert.equal(h.xhrs.length, scenario === 'during upload' ? 1 : 0, scenario);
+    if (scenario === 'during upload') {
+      fs.utimesSync(file, 1000, 1000);
+      h.xhrs[0].status = 200; h.xhrs[0].onload();
+    }
+    for (let i = 0; i < 100 && h.state.running; i++) await new Promise(setImmediate);
+    const unchanged = scenario === 'unchanged part';
+    assert.equal(h.requests.some(r => r.url.endsWith('/commit')), unchanged, scenario);
+    assert.equal(h.nodes.get('doneTag').textContent, unchanged ? '成功' : '部分失败', scenario);
+    if (!unchanged) assert.ok(h.nodes.get('runLog').childNodes.some(n => /重新扫描/.test(n.textContent)));
+  }
+});
+
 test('repicking during upload preserves the active native source', () => {
   const h = harness(); h.state.job = job; h.state.running = true; h.state.sourcePath = 'D:\\docs';
   h.onPicked([{ name: 'other.txt', size: 5, lastModified: 1000 }], 'other');
   assert.equal(h.state.sourcePath, 'D:\\docs');
   assert.equal(h.requests.length, 0);
+});
+
+test('dropping two folders in the browser rejects the selection before any files are read', async () => {
+  const h = selectionHarness({ noBridge: true }); h.state.job = { ...job, exclude: [] }; h.initDropzone();
+  let reads = 0;
+  const items = ['A', 'B'].map(name => ({ webkitGetAsEntry: () => ({
+    isDirectory: true, name, createReader() { reads++; return { readEntries: done => done([]) }; }
+  }) }));
+  h.nodes.get('dropzone').events.drop({ dataTransfer: { items } });
+  await flush();
+  assert.equal(reads, 0);
+  assert.equal(h.requests.length, 0);
+  assert.match(h.nodes.get('toasts').firstChild.textContent, /一个文件夹/);
+});
+
+test('desktop drop and folder picker reject multiple paths but allow a single folder', async () => {
+  const h = selectionHarness(); h.state.job = { ...job, exclude: [] }; h.bind();
+  const paths = ['D:\\docs', 'E:\\docs'];
+  let reads = 0;
+  h.bridge.getPcFileList = (input, progress, done) => { reads++; done({ files: [] }); };
+  h.bridge.getDropFilePaths = () => paths;
+  h.bridge.openFileDialog = done => done({ filePaths: paths });
+  const drop = () => h.nodes.get('dropzone').events.drop({ dataTransfer: { files: [{}] } });
+  drop(); await flush();
+  h.nodes.get('btnNativeBrowse').events.click(); await flush();
+  assert.equal(reads, 0);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.nodes.get('toasts').childNodes.filter(n => /一个文件夹/.test(n.textContent)).length, 2);
+  paths.pop();
+  drop(); await flush();
+  assert.equal(reads, 1);
+  assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 1);
 });
 
 test('a drag read error stops the whole scan instead of proposing deletion', async () => {
@@ -433,6 +605,27 @@ test('type conflicts are preserved before directory batches or native uploads', 
   assert.equal(h.nodes.get('runPhase').textContent, '完成');
 });
 
+test('source switch waits for the old file to be archived before creating its replacement directory', async () => {
+  let completeArchive;
+  const h = harness({ delMode: 'delete', fetch: (url, opt, response) => {
+    if (url.endsWith('/prepare-paths')) return new Promise(resolve => {
+      completeArchive = () => resolve(response({ code: 0, data: { archived: 1 } }));
+    });
+  } });
+  Object.assign(h.state, { job, sourcePath: 'E:\\docs', resumeRunId: 'saved',
+    plan: { generation, upload: [['assets/a.txt', 5]], deleted: [], upload_bytes: 5,
+      type_archives: { assets: 'assets.12345678.del' } },
+    fileMap: { 'assets/a.txt': { ...entry, abs: 'E:\\docs\\assets\\a.txt' } } });
+  h.runUploadActive(); await until(() => completeArchive);
+  const sent = suffix => h.requests.some(r => r.url.endsWith(suffix));
+  assert.ok(!sent('/mkdirs') && !sent('/native-upload'));
+  completeArchive();
+  await until(() => h.native.length === 1);
+  assert.ok(sent('/mkdirs') && !sent('/deleted'));
+  h.native[0].done({}); await until(() => !h.state.running);
+  assert.equal(h.nodes.get('runPhase').textContent, '完成');
+});
+
 test('cancelling type preparation settles without starting native uploads', async () => {
   const h = harness({ fetch: (url) => {
     if (url.endsWith('/prepare-paths')) return new Promise(() => {});
@@ -503,6 +696,8 @@ test('remembering a new PC source finishes before creating its fenced scan plan'
     files: [{ fullPath: 'D:\\docs\\a.txt', size: 5 }]
   });
   h.nativePick('D:\\docs');
+  await until(() => h.nodes.has('askOk'));
+  h.nodes.get('askOk').onclick();
   await until(() => remember);
   assert.equal(h.requests.filter(r => r.url.endsWith('/scan')).length, 0);
   remember();

@@ -4,6 +4,16 @@ set -eu
 
 UID_NUM="${1:?Usage: sh deploy.sh <NAS_UID> <NAS_IP>}"
 NAS_IP="${2:?Usage: sh deploy.sh <NAS_UID> <NAS_IP>}"
+# Offline callers must supply the same IPv4 literal as the shared deployer.
+python3 - "$NAS_IP" <<'PY'
+import ipaddress
+import sys
+
+try:
+    ipaddress.IPv4Address(sys.argv[1])
+except ipaddress.AddressValueError:
+    raise SystemExit('Motrix requires the NAS IPv4 address')
+PY
 PLUGIN=motrix
 USER_NAME="u${UID_NUM}"
 DOCKER=/data/docker/docker

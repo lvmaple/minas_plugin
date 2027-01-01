@@ -37,6 +37,7 @@
 | **POST** | **`/api/deploy/run`** | **部署容器（表单模式）** |
 | **POST** | **`/api/deploy/compose`** | **部署 Compose 项目** |
 | GET | `/api/compose` | 查询 Compose 项目及容器，查询失败的项目带有 `error`，部署清理未完成的项目带有 `deployment_failed` |
+| POST | `/api/compose/:name/start` | 按已保存的 YAML 执行 `up -d`，无需提交配置 |
 | POST | `/api/compose/:name/down` | 停止项目，保留 YAML |
 | POST | `/api/compose/:name/remove` | 停止并删除项目，停止失败时保留配置 |
 | GET | `/api/volumes` | 存储卷列表 |
@@ -52,9 +53,19 @@
 
 在仓库根目录运行 `python -X utf8 deploy-plugins.py --select dockerctl`。PowerShell 入口 `xiaomi-nas-plugin-dockerctl/deploy/package-and-upload.ps1` 调用同一工具，支持 `-OnlyPack` 离线打包。默认通道为 `socat`，通道要求和配置见[统一部署说明](../DEPLOY-PLUGINS.md)。部署完成后可直接跳到[验证清单](#验证清单)。
 
-使用 Compose 时，请确认 `dockerctl.service` 的运行环境可执行 `docker compose version`，或能从 `PATH` 找到独立版 `docker-compose`。部署、查询、停止和删除都优先使用前者。独立版通过 `ps -q` 查询容器，项目列表中的 `services` 每项仅包含 `ID`。项目卡片显示本次查询返回的容器数量。停止项目会移除容器并保留 YAML，此时可显示 0 个容器。
+**使用拉取代理时**，默认助手需要本地已有指定版本的 Skopeo 镜像。首次使用或清理镜像后，请先在「镜像 → 拉取」中清空代理，选择直连并拉取以下完整镜像名。成功后再填写代理拉取目标镜像。助手只检查本地镜像，不会自动下载。普通直连拉取和已通过 `SKOPEO_BIN` 指定原生 Skopeo 的部署无需此步骤。
 
-部署失败后，控制台会恢复已有项目的 YAML，并按项目名、配置文件路径和部署前的服务清单，停止并移除本轮新增服务的容器。不会删除数据卷，也不会自动移除原服务的替换容器。Compose 已对原服务做出的更改可能仍然生效。若清理失败，项目会保留在列表中并显示提示。检查容器后，可再次停止、删除或部署该项目，控制台会先重试清理。
+```text
+quay.io/skopeo/stable@sha256:064d2cefb512c97d5a22979599ca05b7198fd6176494a634e1f31bd6b5fbd77a
+```
+
+表单部署和一键部署均可按镜像 ID 使用无标签镜像。启动命令和额外参数中的引号、转义符必须完整，格式有误时不会创建容器。
+
+使用 Compose 时，请确认 `dockerctl.service` 的运行环境可执行 `docker compose version`，或能从 `PATH` 找到独立版 `docker-compose`。所有项目操作都优先使用前者。独立版通过 `ps -q` 查询容器，项目列表中的 `services` 每项仅包含 `ID`。项目卡片显示本次查询返回的容器数量。
+
+停止项目会保留 YAML 并移除项目容器，包括此前从 YAML 中删除的服务所遗留的容器。项目卡片上的「启动」按已保存的 YAML 重建并启动服务，不使用编辑框内容。若同名项目的容器配置路径与控制台项目路径不一致，部署、更新、启动、停止和删除操作都会中止。请先核对容器所属项目。
+
+部署失败后，控制台会恢复已有项目的 YAML。部署或启动失败时，控制台按项目名、配置文件路径和操作前的服务清单，停止并移除本轮新增服务的容器。不会删除数据卷，也不会自动移除原服务的替换容器。Compose 已对原服务做出的更改可能仍然生效。若清理失败，项目会保留在列表中并显示提示。检查容器后，可再次启动、停止、删除或部署该项目，控制台会先重试清理。
 
 ## 旧版手工部署参考
 

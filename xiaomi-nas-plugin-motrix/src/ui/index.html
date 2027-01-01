@@ -13,7 +13,7 @@
     <script>
       (() => {
         const originalFetch = window.fetch;
-        const showConnectionError = (request, reason) => {
+        const showConnectionError = (reason) => {
           let box = document.getElementById('motrix-connection-detail');
           if (!box) {
             box = document.createElement('pre');
@@ -21,21 +21,23 @@
             box.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;max-width:90vw;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;background:#fff3cd;color:#332700;border:1px solid #caa727;border-radius:6px;font:12px sans-serif';
             document.body.append(box);
           }
-          box.textContent = `连接检查失败\n页面: ${location.href}\n请求: ${request}\n原因: ${reason}`;
+          box.textContent = `Motrix 连接检查失败（${reason}），请检查服务后重试。`;
         };
         window.fetch = function (input, init) {
-          const request = typeof input === 'string' ? input : input.url;
+          const request = typeof input === 'string' ? input : input.url || String(input);
+          if (!request.includes('/rpc/auth/status')) return originalFetch.apply(this, arguments);
           return originalFetch.apply(this, arguments).then(
             response => {
-              if (request.includes('/rpc/auth/status') && !response.ok) {
-                showConnectionError(request, `HTTP ${response.status}`);
+              if (response.ok) {
+                document.getElementById('motrix-connection-detail')?.remove();
+              } else {
+                showConnectionError(`HTTP ${response.status}`);
               }
               return response;
             },
             error => {
-              if (request.includes('/rpc/auth/status')) {
-                showConnectionError(request, `${error.name}: ${error.message}`);
-              }
+              // The request URL and exception text can contain the plugin ticket.
+              showConnectionError('网络请求失败');
               throw error;
             }
           );

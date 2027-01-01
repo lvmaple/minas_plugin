@@ -122,10 +122,16 @@ async function actions({ state = 'running', image, stopOK = true, projects, onRe
     return tab;
   });
   element('chk-all').checked = true;
+  element('dep-image-custom').style = {};
+  const select = element('dep-image');
+  select.options = [];
+  select.querySelector = () => null;
+  select.insertBefore = opt => select.options.push(opt);
   vm.runInNewContext(source, {
     window: { location: { pathname: '/plugin/123/dockerctl/index.html' } },
     document: {
       getElementById: element,
+      createElement: () => ({}),
       querySelector: s => tabs.find(tab => s === '.tab[' + tab.innerHTML + ']'),
       querySelectorAll: s => s === '.tab' ? tabs : s === '.view' ? [element('view-deploy'), element('view-containers')] : []
     },
@@ -136,6 +142,52 @@ async function actions({ state = 'running', image, stopOK = true, projects, onRe
   await settle();
   return { element, posts, requests };
 }
+
+test('deployment rejects incomplete mounts and malformed extra flags without losing valid quoted arguments', async () => {
+  const { element, posts } = await actions();
+  element('dep-image').value = 'demo:local';
+  const row = (host, container) => ({
+    querySelector: selector => ({ value: selector === '.v-host' ? host : container })
+  });
+  const deploy = () => element('btn-deploy-run').click();
+  for (const bad of [row('/data', ''), row(' ', '/app')]) {
+    element('dep-volumes').querySelectorAll = () => [row('/other', '/other'), bad];
+    deploy();
+    assert.match(element('toast').textContent, /挂载/);
+    assert.equal(posts.length, 0);
+  }
+  element('dep-volumes').querySelectorAll = () => [row('', ''), row(' /data ', '/app')];
+  for (const bad of ['--label "open', "--label 'open", '--label dangling\\']) {
+    element('dep-extra').value = bad;
+    deploy();
+    assert.match(element('toast').textContent, /额外参数/);
+    assert.equal(posts.length, 0);
+  }
+  const extra = String.raw`--label "name=a \"quote\"" --label 'x=a "b"'`;
+  element('dep-extra').value = extra;
+  deploy();
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], 'deploy/run');
+  assert.deepEqual(posts[0][1].volumes, [{ host: '/data', container: '/app' }]);
+  assert.equal(posts[0][1].extra, extra);
+});
+
+test('CMD syntax errors prevent deployment but a quoted command is passed unchanged', async () => {
+  const { element, posts } = await actions();
+  element('dep-image').value = 'demo:local';
+  for (const command of ["/bin/sh -c 'echo test", 'echo bad\\']) {
+    element('dep-cmd').value = command;
+    element('btn-deploy-run').click();
+    assert.match(element('toast').textContent, /启动命令/);
+    assert.equal(posts.length, 0);
+  }
+  const command = '/bin/sh -c "echo two words"';
+  element('dep-cmd').value = command;
+  element('btn-deploy-run').click();
+  await settle();
+  assert.equal(posts[0][1].command, command);
+});
 
 test('running shortcut issues a single filtered query and ignores a late all-containers response', async () => {
   let complete;
@@ -180,9 +232,20 @@ test('Compose counts returned containers separately from query failures', async 
   assert.match(html, /bad &lt;config&gt;/);
   assert.equal(html.match(/0 个容器/g)?.length, 1);
   assert.match(html, /1 个容器/);
-  for (const action of ['down', 'rmproj']) {
+  for (const action of ['start', 'down', 'rmproj']) {
     assert.equal(html.split('data-act="' + action + '"').length - 1, 3);
   }
+});
+
+test('starting a saved Compose project ignores the editor and refreshes the project list', async () => {
+  const { element, requests, posts } = await actions({ projects: [{ name: 'demo', services: [] }] });
+  element('compose-yaml').value = 'unsaved';
+  element('compose-name').value = 'another';
+  element('compose-list-start').click();
+  await settle();
+  assert.deepEqual(posts, [['compose/demo/start', null]]);
+  assert.equal(element('compose-yaml').value, 'unsaved');
+  assert.equal(requests.filter(s => s === 'compose').length, 2);
 });
 
 test('refresh on the deploy tab replaces an older pending Compose query', async () => {
@@ -225,6 +288,21 @@ test('a failed or interrupted deployment reloads projects and exposes cleanup ac
     element(interrupted ? 'compose-list-rmproj' : 'compose-list-down').click();
     await settle();
     assert.deepEqual(posts, [[interrupted ? 'compose/demo/remove' : 'compose/demo/down', null]]);
+  }
+});
+
+test('the deploy shortcut and image menu use the same tagged name or ID', async () => {
+  const ID = 'sha256:' + 'c'.repeat(64);
+  for (const [Repository, Tag, ref] of [['registry.test/org/app', 'v1', 'registry.test/org/app:v1'],
+                                        ['<none>', '<none>', ID], ['org/app', '<none>', ID], ['org/app', '', ID]]) {
+    const { element, posts } = await actions({ image: { ID, Repository, Tag } });
+    element('image-list-run').click();
+    await settle();
+    assert.equal(element('dep-image').value, ref);
+    assert.ok(element('dep-image').innerHTML.includes('value="' + ref + '"'));
+    element('btn-deploy-run').click();
+    await settle();
+    assert.equal(posts[0][1].image, ref);
   }
 });
 

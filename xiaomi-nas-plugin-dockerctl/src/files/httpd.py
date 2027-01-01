@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import weakref
+from contextlib import nullcontext
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, urlsplit, parse_qs, unquote
 
@@ -82,6 +83,41 @@ def _compose_containers(name, yml_path):
     return containers
 
 
+def _remove_compose_containers(ids):
+    for action in ("stop", "rm"):
+        code, _, err = run_docker([action, *ids], timeout=60)
+        if code:
+            raise OSError(err or "容器清理失败")
+
+
+def _prepare_compose_action(name, yml_path):
+    # Both up and down select by project name. Check every container before
+    # retrying pending cleanup, publishing YAML or touching project services.
+    code, paths, err = run_docker([
+        "ps", "-a", "--no-trunc", "--filter", "label=com.docker.compose.project=" + name,
+        "--format", '{{.Label "com.docker.compose.project.config_files"}}',
+    ])
+    if code:
+        raise OSError(err or "无法核对 Compose 项目配置")
+    if any(path != os.path.abspath(yml_path) for path in paths.splitlines()):
+        raise OSError("发现同名项目的容器配置路径不匹配，请检查项目归属")
+    _cleanup_failed_compose(name, yml_path)
+
+
+def _down_compose(name, yml_path, remove):
+    _prepare_compose_action(name, yml_path)
+    args = ["down", "--remove-orphans"] if remove else ["down"]
+    code, out, err = _run_compose(_compose_cli(), name, yml_path, args, timeout=60)
+    if not code:
+        # A successful down can leave services dropped from the latest YAML.
+        remaining = _compose_containers(name, yml_path)
+        if remaining:
+            _remove_compose_containers(remaining)
+            if _compose_containers(name, yml_path):
+                raise OSError("仍有项目容器未移除，请检查后重新停止")
+    return code, out, err
+
+
 def _cleanup_failed_compose(name, yml_path, before=None):
     """Undo only new services from a failed up. Keep replacements of old services."""
     pending = yml_path + ".cleanup"
@@ -99,10 +135,7 @@ def _cleanup_failed_compose(name, yml_path, before=None):
             saved = {"ids": [cid for cid, service in current.items() if service not in saved["services"]]}
         ids = [cid for cid in saved["ids"] if cid in current]
         if ids:
-            for action in ("stop", "rm"):
-                code, _, err = run_docker([action, *ids], timeout=60)
-                if code:
-                    raise OSError(err or "容器清理失败")
+            _remove_compose_containers(ids)
     except OSError:
         with open(pending, "w", encoding="utf-8") as stream:
             json.dump(saved, stream)
@@ -432,7 +465,10 @@ def build_run_args(body):
 
     # volumes: [{"host": "/path", "container": "/path", "readonly": false}]
     for v in body.get("volumes") or []:
-        h, c = v.get("host"), v.get("container")
+        h = (v.get("host") or "").strip()
+        c = (v.get("container") or "").strip()
+        if bool(h) != bool(c):
+            return None, "挂载请同时填写主机路径和容器路径"
         if h and c:
             ro = ":ro" if v.get("readonly") else ""
             args += ["-v", f"{h}:{c}{ro}"]
@@ -459,7 +495,7 @@ def build_run_args(body):
         try:
             args += shlex.split(extra)
         except ValueError:
-            pass
+            return None, "额外参数格式错误，请检查引号和转义符"
 
     args.append(image)
     # command override
@@ -468,7 +504,7 @@ def build_run_args(body):
         try:
             args += shlex.split(cmd)
         except ValueError:
-            args += cmd.split()
+            return None, "启动命令格式错误，请检查引号和转义符"
     return args, None
 
 
@@ -901,8 +937,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": code == 0, "output": out, "error": err if code else ""})
             return
 
-        # --- compose down / remove ---
-        m = re.fullmatch(r"/api/compose/([^/]+)/(down|remove)", path)
+        # --- saved Compose projects ---
+        m = re.fullmatch(r"/api/compose/([^/]+)/(start|down|remove)", path)
         if m:
             proj, action = unquote(m.group(1)), m.group(2)
             if not safe_name(proj):
@@ -913,13 +949,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isfile(yml_path):
                     self._json({"error": "project not found"}, 404); return
                 try:
-                    _cleanup_failed_compose(proj, yml_path)
+                    if action == "start":
+                        code, out, err = self._apply_compose(proj, yml_path)
+                    else:
+                        code, out, err = _down_compose(proj, yml_path, action == "remove")
                 except (OSError, ValueError) as exc:
-                    self._json({"ok": False, "error": f"清理未完成，请检查容器：{exc}"}); return
-                args = ["down"]
-                if action == "remove":
-                    args.append("--remove-orphans")
-                code, out, err = _run_compose(_compose_cli(), proj, yml_path, args, timeout=60)
+                    code, out, err = 1, "", str(exc)
                 if action == "remove" and code == 0:
                     shutil.rmtree(proj_dir, ignore_errors=True)
             log_op("Compose " + action, proj, code == 0, err if code else "")
@@ -1014,7 +1049,6 @@ class Handler(BaseHTTPRequestHandler):
         yml_path = os.path.join(proj_dir, "docker-compose.yml")
         try:
             with _compose_lock(name):
-                os.makedirs(proj_dir, exist_ok=True)
                 code, out, err = self._apply_compose(name, yml_path, yaml_text)
         except (OSError, ValueError) as exc:
             code, out, err = 1, "", str(exc)
@@ -1029,20 +1063,25 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     @staticmethod
-    def _apply_compose(name, yml_path, yaml_text):
-        _cleanup_failed_compose(name, yml_path)
+    def _apply_compose(name, yml_path, yaml_text=None):
+        _prepare_compose_action(name, yml_path)
         before = _compose_containers(name, yml_path)
+        # A start uses the saved YAML in place, even when up fails.
+        if yaml_text is not None:
+            os.makedirs(os.path.dirname(yml_path), exist_ok=True)
         # Compose records the file path in container labels. Keep using the
         # project's canonical path and keep staging files outside its build context.
-        with tempfile.TemporaryDirectory(dir=COMPOSE_DIR) as staging:
-            candidate = os.path.join(staging, "candidate.yml")
-            previous = os.path.join(staging, "previous.yml")
-            with open(candidate, "w", encoding="utf-8") as stream:
-                stream.write(yaml_text)
-            updating = os.path.isfile(yml_path)
-            if updating:
-                shutil.copy2(yml_path, previous)
-            os.replace(candidate, yml_path)
+        stage = tempfile.TemporaryDirectory(dir=COMPOSE_DIR) if yaml_text is not None else nullcontext()
+        with stage as staging:
+            if staging is not None:
+                candidate = os.path.join(staging, "candidate.yml")
+                previous = os.path.join(staging, "previous.yml")
+                with open(candidate, "w", encoding="utf-8") as stream:
+                    stream.write(yaml_text)
+                updating = os.path.isfile(yml_path)
+                if updating:
+                    shutil.copy2(yml_path, previous)
+                os.replace(candidate, yml_path)
             code = 1
             keep_failed = False
             try:
@@ -1055,7 +1094,7 @@ class Handler(BaseHTTPRequestHandler):
                         err = f"部署失败，清理未完成，请检查容器：{exc}\n{err}"
                 return code, out, err
             finally:
-                if code != 0:
+                if code != 0 and staging is not None:
                     if updating:
                         os.replace(previous, yml_path)
                     elif not keep_failed:

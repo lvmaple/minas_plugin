@@ -6,7 +6,7 @@
 
 部署前确认 NAS 上已有 `/data/docker/docker` 和上面指定的官方镜像。Docker Hub 在本机不可达，GHCR 可用。
 
-从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。部署时会把 NAS 地址一并传给安装脚本。只需离线打包时，给 PowerShell 脚本加 `-OnlyPack`。
+从仓库根目录执行以下任一命令。PowerShell 脚本复用统一部署工具，默认使用已有的 `socat` 管理通道。若使用主机名连接，工具会在上传前从本机解析 NAS 的 IPv4 地址并传给安装脚本。若解析失败，可直接填写 NAS 的 IPv4 地址。只需离线打包时，给 PowerShell 脚本加 `-OnlyPack`。
 
 - Python `python -X utf8 deploy-plugins.py --select motrix`
 - PowerShell `.\xiaomi-nas-plugin-motrix\deploy\package-and-upload.ps1`
@@ -16,6 +16,8 @@
 从 NAS 插件图标打开 Motrix。插件首页直接加载官方 Motrix Web 界面，静态资源由插件提供，RPC 请求经 NAS 的插件地址转发。备用的简易任务页保存在 `manager.html`。插件代理在 NAS 端读取 `/data/motrix-server/data/operator-token` 向 Motrix 认证；用户无需查找或输入它，Operator token 也不会传给浏览器。插件接口使用专用随机凭据限制访问。容器的 8080 端口仅绑定 NAS 本机回环地址，不能从局域网直接访问。代理还把 `/rpc/query/`、`/rpc/command/` 下成功应答的纯文本结果包成 JSON：Motrix Web 对所有 RPC 应答都按 JSON 解析，而固定的 `2.0.0-beta.40` 对同步状态这类字符串结果返回不带引号的纯文本（上游自 v2.3.0 起改为返回 JSON），否则 Tracker 页面会一直显示“无法获取同步状态”，尽管同步本身成功。
 
 持久数据：`/data/motrix-server/data`。默认下载目录为 `/nas/pool0/u<UID>/data/motrix-downloads`；添加任务或在通用设置中使用 Motrix 自带的服务器文件夹选择器，可改为 `/nas/pool0/u<UID>/data` 内的其他目录。容器仅挂载并允许这个用户的 `data` 目录，Motrix 会拒绝越界路径和符号链接逃逸。插件界面使用小米橙白配色。
+
+插件仅在下载容器和 Web 代理均在运行时报告运行中。启用时若代理启动失败，插件会停止本次新启动的容器，保留此前已在运行的容器。解决代理故障后可重新启用。页面连接检查失败时只显示 HTTP 状态码或网络错误提示，再次检查成功后自动清除。
 
 本插件使用平台的手动注册方法。`motrix-restore.service` 会在 NAS 重启后恢复插件目录、图标、列表条目和 Web 代理配置，再异步排入代理重启，让已运行的代理也刷新出站规则。`motrix-web-proxy.service` 通过仅 NAS 本地 root 可访问的 Unix socket 转发接口。容器本身由 Docker 的 `unless-stopped` 策略重启。
 
