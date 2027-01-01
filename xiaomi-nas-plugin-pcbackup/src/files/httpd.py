@@ -376,10 +376,21 @@ def _run_append(job, lines):
             f.write(json.dumps(ln, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
+def _delete_archive_source(manifest, path):
+    """按普通名或带标识的归档名反查原路径，避免每次扫描遍历所有历史删除记录。"""
+    archives = manifest.get("delete_archives")
+    if archives and path.endswith(DEL_SUFFIX):
+        stem = path[:-len(DEL_SUFFIX)]
+        for source in (stem, stem.rpartition(".")[0]):
+            if archives.get(source, {}).get("path") == path:
+                return source
+    return None
+
+
 def _apply_line(m, ln):
     """把一行日志操作应用到内存态。写侧（manifest_* 助手）与放侧（_fold）共用，
     操作语义单点维护。行格式：
-    {"op":"up","p":rel,"s","m","t"[,"adopted"]} / {"op":"del","p"}
+    {"op":"up","p":rel,"s","m","t"[,"adopted"]} / {"op":"del","p"[,"archive"]}
     {"op":"excl","p"} / {"op":"excl_clear"} / {"op":"meta","folder"}"""
     op = ln.get("op")
     if op == "source_switch":
@@ -395,7 +406,7 @@ def _apply_line(m, ln):
         return
     if op == "excl_move":
         source, target = ln["source"], ln["target"]
-        m["excluded"] = [target + p[len(source):] if p.startswith(source + "/") else p
+        m["excluded"] = [target + p[len(source):] if p == source or p.startswith(source + "/") else p
                          for p in m["excluded"]]
         return
     p = ln.get("p", "")
@@ -412,12 +423,18 @@ def _apply_line(m, ln):
             if "disk_mtime_ms" in ln:
                 ent["disk_mtime_ms"] = ln["disk_mtime_ms"]
         files[p] = ent
+        # 用户上传的文件已占用归档名，撤销该路径的替换权限。
+        source = _delete_archive_source(m, p)
+        if source is not None:
+            del m["delete_archives"][source]
         if "previous_source" in m:
             m["previous_source"].pop(p, None)
         if p in excl:
             excl.remove(p)
     elif op == "del":
         files.pop(p, None)
+        if ln.get("archive"):
+            m.setdefault("delete_archives", {})[p] = ln["archive"]
     elif op == "excl":
         files.pop(p, None)
         if p not in excl:
@@ -508,10 +525,12 @@ def load_manifest(job):
         # 只有主档缺失/损坏/真全空（folder、excluded 也空）才回退镜像，
         # 否则陈旧镜像会复活旧目录条目或丢掉 excluded 列表
         if (m is None or (not m.get("files") and not m.get("folder")
-                          and not m.get("excluded") and not m.get("previous_source"))) and mirror_path:
+                          and not m.get("excluded") and not m.get("previous_source")
+                          and not m.get("delete_archives"))) and mirror_path:
             m2 = _load_json(mirror_path, None)
             # 任务列表也会加载清单。共享目录中的镜像无法归属，不能缓存到另一任务。
-            if (m2 and m2.get("manifest_id") == manifest_id and (m2.get("files") or m2.get("previous_source"))
+            if (m2 and m2.get("manifest_id") == manifest_id
+                    and (m2.get("files") or m2.get("previous_source") or m2.get("delete_archives"))
                     and not _destination_conflict(load_jobs(), job["destination"], job["id"])):
                 m = m2
         if m is None:
@@ -547,16 +566,19 @@ def manifest_upsert(job, entries):
             _apply_line(m, ln)
 
 
-def manifest_del(job, rels):
-    """删除记账（墓碑行）：从 files 移除。"""
+def manifest_del(job, rels, archives=None):
+    """同一行记录原路径移出清单和本次归档的归属。"""
     with _job_lock(job["id"]):
         m = load_manifest(job)
         lines = []
         for rel in rels:
             ln = {"op": "del", "p": rel}
-            _apply_line(m, ln)
+            if archives and rel in archives:
+                ln["archive"] = archives[rel]
             lines.append(ln)
         _run_append(job, lines)
+        for ln in lines:
+            _apply_line(m, ln)
 
 
 def manifest_exclude(job, rels):
@@ -878,18 +900,22 @@ def start_resume(job, body):
         return resume_status(job)
 
 
-def _plan_type_archives(upload, directories, snapshot, previous_source):
-    """保留与新文件同名的目录，以及切换来源后挡住新目录的旧文件。"""
+def _archive_name(rel):
+    return rel + "." + uuid.uuid4().hex[:8] + DEL_SUFFIX
+
+
+def _plan_type_archives(upload, directories, snapshot, retained):
+    """保留同名目录，以及旧来源或排除清单中挡住新目录的文件。"""
     conflicts = {rel for rel, _ in upload if rel in directories}
-    if previous_source:
+    if retained:
         for rel, _ in upload:
             parent = rel.rpartition("/")[0]
             while parent and parent not in directories:
-                if parent in previous_source and parent in snapshot:
+                if parent in retained and parent in snapshot:
                     conflicts.add(parent)
                     break
                 parent = parent.rpartition("/")[0]
-    return {rel: rel + "." + uuid.uuid4().hex[:8] + DEL_SUFFIX for rel in sorted(conflicts)}
+    return {rel: _archive_name(rel) for rel in sorted(conflicts)}
 
 
 @_job_operation(exclusive=True)
@@ -921,7 +947,9 @@ def prepare_type_conflicts(job, run_id):
                     return 409, "归档路径已被占用，请重新扫描"
                 os.rename(source, target)
                 archived += 1
-            if old_directory and os.path.isdir(target) and any(p.startswith(rel + "/") for p in manifest["excluded"]):
+            if ((old_directory and os.path.isdir(target)
+                 and any(p.startswith(rel + "/") for p in manifest["excluded"]))
+                    or (not old_directory and os.path.isfile(target) and rel in manifest["excluded"])):
                 lines.append({"op": "excl_move", "source": rel, "target": archive_rel})
         if lines:
             _run_append(job, lines)
@@ -1228,7 +1256,11 @@ def _match_excludes(rel, patterns):
         if not p:
             continue
         if p.endswith("/"):
-            if p[:-1] in dirs:
+            name = p[:-1]
+            if "*" not in name and "?" not in name:
+                if name in dirs:
+                    return True
+            elif any(fnmatch.fnmatchcase(d, name.replace("[", "[[]")) for d in dirs):
                 return True
         else:
             # 前端仅把 * 和 ? 当通配符。转义左方括号，避免 fnmatch 把 [abc] 当字符集。
@@ -1313,7 +1345,9 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
         upload, skipped, repaired, adopted = [], 0, 0, 0
         adopted_entries = []
         mfiles = manifest["files"]
-        previous_source = manifest.get("previous_source", {})
+        # 保留的旧数据不能按普通存量文件认领；重新纳入备份时以 PC 内容为准。
+        retained = set(manifest.get("previous_source", ()))
+        retained.update(manifest["excluded"])
         for rel, (s, m) in incoming.items():
             me = mfiles.get(rel)
             disk = snapshot.get(rel)
@@ -1326,7 +1360,8 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
             disk_matches = bool(disk is not None and disk[0] == s and abs(disk[1] - disk_mtime) <= 1)
             if unchanged and disk_matches:
                 skipped += 1
-            elif not me and disk is not None and rel not in previous_source:
+            elif (not me and disk is not None and rel not in retained
+                  and _delete_archive_source(manifest, rel) is None):
                 # 认领：NAS 上已有同名且大小+修改时间一致的文件（别的途径同步来的），
                 # 直接登记进清单库，不再重传
                 ds, dm = disk
@@ -1360,7 +1395,7 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
             "deleted": sorted(rel for rel in manifest["files"] if rel not in incoming),
             "excluded_kept": len(manifest.get("excluded") or []),
             "prune_excluded": prune,
-            "type_archives": _plan_type_archives(upload, directories, snapshot, previous_source),
+            "type_archives": _plan_type_archives(upload, directories, snapshot, retained),
         }
         st["phase"] = "done"
     except Exception as e:
@@ -1390,7 +1425,7 @@ def build_plan(job, body):
         incoming, manifest, err, folder, prune = build_plan_gates(job, body)
         if err is not None:
             return err
-        _rotate_native_generation(job)
+        _rotate_native_generation(job, old_run)
         if corrupt_resume:
             # Keep the original bytes for recovery, only after all scan gates
             # passed and old native attempts have been fenced out.
@@ -1550,20 +1585,26 @@ def _native_paths(record):
     return {"temp_name": temp_name, "ready_name": ready_name, "temp": temp, "ready": ready}
 
 
-def _retire_native_upload(job, record):
-    """Persist ownership before superseding a token; never remove its bytes here."""
+def _native_retirement_candidate(record):
     if (not isinstance(record, dict) or record.get("data_root") != USER_DATA_ROOT
             or not validate_rel(record.get("p"))):
-        return  # Unprovable legacy data is not eligible for automatic deletion.
+        return False  # Unprovable legacy data is not eligible for automatic deletion.
     paths = _native_paths(record)
-    if paths is None:
-        return
-    if record.get("settled") and not any(os.path.lexists(paths[k]) for k in ("temp", "ready")):
-        return  # Completed uploads have no staging data to collect.
+    # Completed uploads have no staging data. An in-flight PUT can still write later.
+    return paths is not None and (not record.get("settled") or
+                                  any(os.path.lexists(paths[k]) for k in ("temp", "ready")))
+
+
+def _retire_native_upload(job, record, retired_at=None):
+    """Persist ownership before superseding a token; never remove its bytes here."""
+    if not _native_retirement_candidate(record):
+        return False
     path = safe_join(DATA_DIR, "native-retired/" + record["token"] + ".json")
     if path is None:
         raise OSError("原生上传回收记录路径非法")
-    _save_json(path, dict(record, job_id=job["id"], retired_at=time.time()))
+    _save_json(path, dict(record, job_id=job["id"],
+                          retired_at=time.time() if retired_at is None else retired_at))
+    return True
 
 
 def _retire_job_uploads(job):
@@ -1577,6 +1618,54 @@ def _retire_job_uploads(job):
                     _retire_native_upload(job, json.load(stream))
 
 
+def _retire_revoked_uploads(job):
+    """Process an invalidated native plan once, off the scan and upload paths."""
+    jid = job["id"]
+    marker = os.path.join(job_dir(jid), "native-revoked.json")
+    with _lifecycle(jid).permit():
+        notice = _load_json(marker, None)
+        if not isinstance(notice, dict) or type(notice.get("retired_at")) not in (float, int):
+            return
+        current = _load_json(_generation_path(job), None)
+        if not current:
+            return
+    # A new scan can replace the marker while this pass is running. Only
+    # detach a receipt that still matches and cannot belong to the live plan.
+    directory = safe_join(job_dir(jid), "native")
+    if not directory:
+        return
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False) or not entry.name.endswith(".json"):
+                continue
+            try:
+                with open(entry.path, encoding="utf-8") as stream:
+                    record = json.load(stream)
+            except (FileNotFoundError, ValueError):
+                continue
+            if (not isinstance(record, dict) or record.get("version") != 2
+                    or record.get("generation") == current
+                    or not re.fullmatch(r"[0-9a-f]{32}", str(record.get("generation")))
+                    or not _native_retirement_candidate(record)
+                    or _native_record_path(job, record["p"]) != entry.path):
+                continue
+            # Take an exclusive permit only for stale attempts, never for the
+            # many already completed receipts in a large incremental backup.
+            with _lifecycle(jid).permit(exclusive=True):
+                if _load_json(marker, None) != notice:
+                    return
+                if _resume_is_current(job, record["generation"]):
+                    continue
+                with open(entry.path, encoding="utf-8") as stream:
+                    if json.load(stream) != record:
+                        continue
+                if _retire_native_upload(job, record, notice["retired_at"]):
+                    os.remove(entry.path)
+    with _lifecycle(jid).permit(exclusive=True):
+        if _load_json(marker, None) == notice:
+            os.remove(marker)
+
+
 def cleanup_native_uploads(now=None):
     """Collect only registered, obsolete tokens after both retirement and I/O grace.
 
@@ -1584,11 +1673,21 @@ def cleanup_native_uploads(now=None):
     backups are never candidates. Run outside HTTP requests and the hot path.
     """
     now = time.time() if now is None else now
-    cutoff, removed = now - NATIVE_RETIRE_GRACE, 0
+    with _NATIVE_GC_LOCK:
+        for job in load_jobs().values():
+            try:
+                _retire_revoked_uploads(job)
+            except (OSError, ValueError, TypeError) as error:
+                print("[pcbackup] native retirement deferred: %s" % error, flush=True)
+        return _collect_retired_uploads(now - NATIVE_RETIRE_GRACE)
+
+
+def _collect_retired_uploads(cutoff):
+    removed = 0
     directory = safe_join(DATA_DIR, "native-retired")
     if directory is None or not os.path.isdir(directory):
         return 0
-    with _NATIVE_GC_LOCK, os.scandir(directory) as entries:
+    with os.scandir(directory) as entries:
         for entry in entries:
             if not entry.is_file(follow_symlinks=False) or not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
                 continue
@@ -1679,8 +1778,16 @@ def _generation_path(job):
     return os.path.join(job_dir(job["id"]), "native-generation.json")
 
 
-def _rotate_native_generation(job):
-    _save_json(_generation_path(job), uuid.uuid4().hex)
+def _rotate_native_generation(job, pending=None):
+    generation = uuid.uuid4().hex
+    if (pending and pending.get("source_kind", "native") == "native"
+            and os.path.isdir(os.path.join(job_dir(job["id"]), "native"))):
+        # Replacing a plan may never prepare the old paths again. Keep just
+        # one persistent notice per job; scanning every receipt here would
+        # block edits and rescans of large backups.
+        _save_json(os.path.join(job_dir(job["id"]), "native-revoked.json"),
+                   {"generation": generation, "retired_at": time.time()})
+    _save_json(_generation_path(job), generation)
     _RESUME_ID_CACHE.pop(job["id"], None)
 
 
@@ -1931,17 +2038,64 @@ def commit_file(job, rel, size, mtime):
     return 200, {"path": rel, "size": actual}
 
 
+def _archive_identity(path):
+    """核对文件身份和内容。无法确认归属时不允许覆盖。"""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        # 同一时钟刻度内改写可能不改变 ctime。小文件全量核对，大文件仅读首尾，
+        # 避免标记删除一批视频时重新读完整个备份。
+        block = 32 * 1024
+        with open(path, "rb") as stream:
+            digest = hashlib.sha256(stream.read(block))
+            if st.st_size > block:
+                stream.seek(max(block, st.st_size - block))
+                digest.update(stream.read(block))
+        return dict(_published_identity(st), ctime_ns=st.st_ctime_ns, digest=digest.hexdigest())
+    except OSError:
+        return None
+
+
+def _delete_archive_target(destf, rel, manifest, incoming, excluded):
+    """仅复用同一原路径的归档，且文件仍与改名时一致。"""
+    def reserved(name):
+        return name in incoming or name in manifest["files"] or name in excluded
+
+    previous = manifest.get("delete_archives", {}).get(rel)
+    if previous:
+        name = previous["path"]
+        # 即使从镜像恢复，也只允许同目录的两种归档名。
+        if (name.startswith(rel) and re.fullmatch(r"(?:\.[0-9a-f]{8})?\.del", name[len(rel):])
+                and not reserved(name)):
+            target = destf + name[len(rel):]
+            if previous.get("identity") and _archive_identity(target) == previous["identity"]:
+                return name, target
+    name = rel + DEL_SUFFIX
+    while reserved(name) or os.path.lexists(destf + name[len(rel):]):
+        name = _archive_name(rel)
+    return name, destf + name[len(rel):]
+
+
 @_job_operation(exclusive=True)
 def tombstone(job, paths, mode="del"):
     """处理 PC 端已删除的文件。
-    mode="del"（默认）：改名为 <原名>.del，数据保留；已有 .del 则覆盖为最新版本。
+    mode="del"（默认）：同一路径只替换上次由本任务保留的归档，用户文件重名时另取名。
     mode="delete"：直接删除 NAS 上的备份文件（不可恢复）。"""
     results = []
     renamed = []
     popped = []
     seen = set()
+    archives = {}
     with _job_lock(job["id"]):
         m = load_manifest(job)
+        if mode != "delete":
+            # 删除在上传前执行。为本轮 PC 文件预留名字，重启后从续传计划恢复。
+            incoming = _SCAN_STATE.get(job["id"], {}).get("incoming")
+            if incoming is None:
+                pending = load_resume(job) or {}
+                incoming = {p for p, _, _ in pending.get("files", ()) if p.endswith(DEL_SUFFIX)}
+            excluded = set(m["excluded"])
         for rel in paths:
             if not validate_rel(rel):
                 results.append({"p": rel, "status": "invalid"})
@@ -1956,8 +2110,13 @@ def tombstone(job, paths, mode="del"):
                     os.remove(destf)
                     results.append({"p": rel, "status": "deleted"})
                 else:
-                    os.replace(destf, destf + DEL_SUFFIX)
-                    results.append({"p": rel, "status": "renamed"})
+                    archive, target = _delete_archive_target(destf, rel, m, incoming, excluded)
+                    os.replace(destf, target)
+                    archives[rel] = {"path": archive, "identity": _archive_identity(target)}
+                    result = {"p": rel, "status": "renamed"}
+                    if archive != rel + DEL_SUFFIX:
+                        result["archive"] = archive
+                    results.append(result)
                 renamed.append(rel)
             elif destf and os.path.isfile(destf + DEL_SUFFIX):
                 results.append({"p": rel, "status": "already"})
@@ -1965,7 +2124,7 @@ def tombstone(job, paths, mode="del"):
                 results.append({"p": rel, "status": "missing"})
             popped.append(rel)
         if popped:
-            manifest_del(job, popped)   # 记账出口（墓碑行）
+            manifest_del(job, popped, archives)
     # 只清理受影响路径上变空的目录（不再全树遍历）
     _prune_empty_dirs(job["destination"], renamed)
     return 200, results
@@ -2200,7 +2359,7 @@ def update_job(jid, body):
                     # the user explicitly confirms replacement during the scan.
                     record = None
                 _bind_legacy_resume(old_job, record, _native_generation(old_job))
-                _rotate_native_generation(job)
+                _rotate_native_generation(job, record)
                 if (job["destination"] != old_job["destination"] or
                         (body.get("reset_source_manifest") is True and job.get("pc_path") != old_job.get("pc_path"))):
                     _switch_job_manifest(job, old_job)

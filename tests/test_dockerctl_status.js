@@ -72,7 +72,7 @@ async function actions({ state = 'running', image, stopOK = true, projects, onRe
       nodes.set(id, {
         innerHTML: '', classList: new Set(), events: {},
         addEventListener(name, fn) { this.events[name] = fn; },
-        click() { (this.events.click || this.onclick)({ stopPropagation() {} }); },
+        click() { (this.events.click || this.onclick)({ target: this, stopPropagation() {} }); },
         getAttribute(key) {
           const value = this.innerHTML.match(new RegExp(key + '="([^"]*)"'))?.[1] || '';
           return value.replaceAll('&lt;', '<').replaceAll('&gt;', '>');
@@ -142,6 +142,65 @@ async function actions({ state = 'running', image, stopOK = true, projects, onRe
   await settle();
   return { element, posts, requests };
 }
+
+test('container and image drawers show query errors instead of empty metadata', async () => {
+  const image = { ID: 'def', Repository: 'demo', Tag: 'latest' };
+  const { element } = await actions({ image, onRequest(route) {
+    if (route === 'containers/abc' || route === 'images/def') {
+      return { error: 'timeout <inspect>', detail: {} };
+    }
+  } });
+  for (const id of ['container-list-card', 'image-list-card']) {
+    element(id).click();
+    await settle();
+    const body = element('drawer-body').innerHTML;
+    assert.match(body, /查询失败/);
+    assert.match(body, /timeout &lt;inspect&gt;/);
+    assert.doesNotMatch(body, /无挂载|无端口映射|基本信息/);
+    element('drawer-close').click();
+  }
+});
+
+test('a late log response cannot replace a different container’s logs', async () => {
+  let finishFirst;
+  const { element } = await actions({ onRequest(route) {
+    if (route === 'containers/abc/logs?tail=300') return new Promise(resolve => { finishFirst = resolve; });
+    if (route === 'containers/def/logs?tail=300') return { logs: 'second' };
+  } });
+  element('container-list-logs').click();
+  element('drawer-x').click();
+  element('container-list-card').innerHTML = 'data-id="def" data-name="new"';
+  element('container-list-logs').click();
+  await settle();
+  finishFirst({ logs: 'first' });
+  await settle();
+  assert.match(element('drawer-title').textContent, /new/);
+  assert.match(element('drawer-body').innerHTML, /second/);
+  assert.doesNotMatch(element('drawer-body').innerHTML, /first/);
+});
+
+test('late detail failures cannot overwrite newer drawers or modify a closed drawer', async () => {
+  let fail;
+  const image = { ID: 'def', Repository: 'other', Tag: 'v2' };
+  const { element } = await actions({ image, onRequest(route) {
+    if (route === 'images/def') return new Promise((_, reject) => { fail = reject; });
+    if (route === 'containers/abc') return { detail: { Name: '/demo', Mounts: [] } };
+  } });
+  element('image-list-card').click();
+  element('drawer-close').click();
+  const closed = element('drawer-body').innerHTML;
+  fail(new Error('closed'));
+  await settle();
+  assert.equal(element('drawer-body').innerHTML, closed);
+  element('image-list-card').click();
+  element('drawer-x').click();
+  element('container-list-card').click();
+  await settle();
+  fail(new Error('offline'));
+  await settle();
+  assert.equal(element('drawer-title').textContent, 'demo');
+  assert.match(element('drawer-body').innerHTML, /无挂载/);
+});
 
 test('deployment rejects incomplete mounts and malformed extra flags without losing valid quoted arguments', async () => {
   const { element, posts } = await actions();

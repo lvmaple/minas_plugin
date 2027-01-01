@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -175,3 +176,78 @@ class DockerStatusTests(unittest.TestCase):
 
             with self.subTest(script=script), patch.object(backend.subprocess, "run", side_effect=invoke):
                 self.assertEqual(self.get("containers/demo/logs?tail=300"), {"logs": logs, "error": error})
+
+    def test_detail_queries_distinguish_invalid_or_failed_inspect_from_empty_mounts(self):
+        for endpoint in ("containers/demo", "images/demo"):
+            for result in ((1, "", "timeout"), (1, "", ""), (0, "[]", ""), (0, "invalid", "")):
+                with self.subTest(endpoint=endpoint, result=result), patch.object(
+                        backend, "run_docker", return_value=result):
+                    self.assertTrue(self.get(endpoint)["error"])
+            detail = {"Name": "example", "Mounts": []}
+            with patch.object(backend, "run_docker", return_value=(0, json.dumps([detail]), "")):
+                self.assertEqual(self.get(endpoint), {"detail": detail, "error": ""})
+
+    def test_silent_pull_times_out_and_reaps_the_process(self):
+        task = {"id": "slow", "frames": [], "status": "running"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(backend.PULL_TASK, task=task):
+            finished = Path(tmp) / "finished"
+            script = "import sys,time; time.sleep(1); open(sys.argv[1],'w').close()"
+            code, _, error = backend._stream_pull(
+                ["-c", script, str(finished)], "slow", binary=sys.executable, timeout=0.1)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(error, "timeout")
+            self.assertIsNotNone(task["proc"].returncode)
+            self.assertFalse(finished.exists())
+
+    def test_successful_pull_keeps_rolling_frames_and_all_output(self):
+        task = {"id": "done", "frames": [], "status": "running"}
+        with patch.dict(backend.PULL_TASK, task=task):
+            result = backend._stream_pull(["-c", "for i in range(16): print(i)"],
+                                          "done", binary=sys.executable, timeout=5)
+        frames = [str(i) for i in range(16)]
+        self.assertEqual(result, (0, "\n".join(frames), ""))
+        self.assertEqual(task["frames"], frames[-12:])
+
+    def test_proxy_timeout_stops_the_helper_and_does_not_tag_the_image(self):
+        task = {"id": "proxy", "frames": [], "status": "running"}
+        stream = backend._stream_pull
+
+        def run_helper(args, task_id, binary, env):
+            self.assertEqual(env["DOCKERCTL_CONTAINER_NAME"], "dockerctl-skopeo-proxy")
+            return stream(["-c", "import time; time.sleep(1)"], task_id,
+                          binary=sys.executable, timeout=0.1)
+
+        with patch.dict(backend.PULL_TASK, task=task), patch.object(backend, "log_op"), \
+                patch.object(backend, "_stream_pull", side_effect=run_helper), \
+                patch.object(backend, "run_docker", return_value=(0, "", "")) as docker, \
+                patch.object(backend, "_record_pull_time") as record:
+            backend._run_pull_task("demo", "alias", "proxy", "http://proxy.test:8000", "skopeo-container")
+            self.assertEqual((task["status"], task["error"]), ("error", "timeout"))
+            docker.assert_called_once_with(["stop", "-t", "1", "dockerctl-skopeo-proxy"], timeout=10)
+            record.assert_not_called()
+
+    def test_manual_pull_cancel_keeps_its_status_and_streamed_progress(self):
+        task = {"id": "manual", "image": "demo", "frames": [], "status": "running"}
+        stream = backend._stream_pull
+
+        def run_cli(args, task_id):
+            return stream(["-c", "import time; print('started',flush=True); time.sleep(8)"],
+                          task_id, binary=sys.executable, timeout=6)
+
+        with patch.dict(backend.PULL_TASK, task=task), patch.object(backend, "log_op"), \
+                patch.object(backend, "_stream_pull", side_effect=run_cli):
+            worker = threading.Thread(target=backend._run_pull_task, args=("demo", "", "manual"))
+            worker.start()
+            try:
+                deadline = time.monotonic() + 4
+                while not backend._pull_snapshot()["frames"] and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(backend._pull_snapshot()["frames"], ["started"])
+                self.assertTrue(self.post("images/pull/cancel")["ok"])
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual((task["status"], task["error"]), ("error", "已手动取消"))
+            finally:
+                if task.get("proc") and task["proc"].poll() is None:
+                    task["proc"].kill()
+                worker.join(3)

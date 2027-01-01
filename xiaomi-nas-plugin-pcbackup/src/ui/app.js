@@ -712,18 +712,21 @@
   }
 
   // 排除规则预编译（缓存）：大目录逐文件匹配不能每次重新编译正则，否则主线程冻死
-  var _exclCache = { src: null, dirPats: [], rePats: [] };
+  var _exclCache = { src: null };
   function compileExcludes(pats) {
     var key = JSON.stringify(pats || []);
     if (_exclCache.src === key) return _exclCache;
-    var dirPats = [], rePats = [];
+    var dirNames = new Set(), dirPats = [], rePats = [];
     (pats || []).forEach(function (p) {
       p = String(p || "").trim();
       if (!p) return;
-      if (p.slice(-1) === "/") dirPats.push(p.slice(0, -1));
-      else rePats.push(globToRe(p));
+      if (p.slice(-1) === "/") {
+        var dir = p.slice(0, -1);
+        if (/[*?]/.test(dir)) dirPats.push(globToRe(dir));
+        else dirNames.add(dir);
+      } else rePats.push(globToRe(p));
     });
-    _exclCache = { src: key, dirPats: dirPats, rePats: rePats };
+    _exclCache = { src: key, dirNames: dirNames, dirPats: dirPats, rePats: rePats };
     return _exclCache;
   }
 
@@ -731,9 +734,11 @@
     var ex = compileExcludes(pats);
     var segs = rel.split("/");
     var base = segs[segs.length - 1];
-    var dirs = segs.slice(0, -1);
-    for (var i = 0; i < ex.dirPats.length; i++) {
-      if (dirs.indexOf(ex.dirPats[i]) !== -1) return true;
+    for (var i = 0; i < segs.length - 1; i++) {
+      if (ex.dirNames.has(segs[i])) return true;
+      for (var k = 0; k < ex.dirPats.length; k++) {
+        if (ex.dirPats[k].test(segs[i])) return true;
+      }
     }
     for (var j = 0; j < ex.rePats.length; j++) {
       if (ex.rePats[j].test(base) || ex.rePats[j].test(rel)) return true;
@@ -848,7 +853,7 @@
       return [u[0], fmtBytes(u[1])];
     }));
     fillList($("planDelList").querySelector(".list-body"), plan.deleted.map(function (p) {
-      return [p, ".del"];
+      return [p, "待处理"];
     }));
     $("planUploadList").hidden = !plan.upload.length;
     $("planDelList").hidden = !plan.deleted.length;
@@ -1224,8 +1229,10 @@
             { paths: cur, mode: delMode, generation: generation });
         }, "处理删除").then(function (res) {
           (res || []).forEach(function (r) {
-            if (r.status === "renamed") { delCount++; log("⟲ " + r.p + " → .del", "lg-del"); }
-            else if (r.status === "deleted") { delCount++; log("✂ 已删除 " + r.p, "lg-err"); }
+            if (r.status === "renamed") {
+              delCount++;
+              log("⟲ " + r.p + " → " + (r.archive || r.p + ".del"), "lg-del");
+            } else if (r.status === "deleted") { delCount++; log("✂ 已删除 " + r.p, "lg-err"); }
           });
           return batch();
         });
