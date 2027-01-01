@@ -267,6 +267,26 @@ test('brackets in a custom exclusion match a literal prefix and not a character 
   assert.deepEqual(scan.files.map(f => f.p), ['draft.txt', 'sub/report.txt']);
 });
 
+for (const sourceKind of ['browser', 'native']) {
+  test(sourceKind + ' directory globs match each directory segment but never the file name', async () => {
+    const h = selectionHarness({ noBridge: sourceKind === 'browser' });
+    h.state.job = { ...job, pc_path: 'D:\\docs', exclude: ['build*/', 'tmp?/', '[draft]*/', 'node_modules/'] };
+    const paths = ['build/a', 'src/build-web/out/a', 'tmp7/file', 'src/[draft]notes/note',
+      'src/node_modules/lib.js', 'src/build.txt', 'tmp/file', 'tmp12/file', 'src/draft/note', 'src/rebuild/file'];
+    if (sourceKind === 'browser') {
+      h.onPicked(paths.map(p => ({ webkitRelativePath: 'docs/' + p, size: 5, lastModified: 1000 })), 'docs');
+    } else {
+      h.bridge.getPcFileList = (input, progress, done) => done({
+        files: paths.map(p => ({ fullPath: input.pcPath + '\\' + p.replace(/\//g, '\\') }))
+      });
+      h.nativePick('D:\\docs');
+    }
+    await until(() => h.requests.some(r => r.url.endsWith('/scan')));
+    const scan = JSON.parse(h.requests.find(r => r.url.endsWith('/scan')).opt.body);
+    assert.deepEqual(scan.files.map(f => f.p), ['src/build.txt', 'src/draft/note', 'src/rebuild/file', 'tmp/file', 'tmp12/file']);
+  });
+}
+
 test('a late browser filtering batch cannot overwrite a newer selection', async () => {
   const h = selectionHarness({ noBridge: true }); h.state.job = { ...job, exclude: [] };
   const old = Array.from({ length: 3001 }, (_, i) => ({ name: 'old' + i, webkitRelativePath: 'docs/old' + i, size: 1, lastModified: 1000 }));
@@ -586,6 +606,23 @@ for (const status of ['partial', 'cancelled']) {
     h.state.cancel = true; h.abortAllUploads(); await until(() => !h.state.running);
   });
 }
+
+test('deletion log shows the actual archive path on collision and the default name otherwise', async () => {
+  const h = harness({ delMode: 'del', fetch: (url, opt, response) => {
+    if (url.endsWith('/deleted')) return Promise.resolve(response({ code: 0, data: [
+      { p: 'sub/document', status: 'renamed', archive: 'sub/document.12345678.del' },
+      { p: 'sub/note', status: 'renamed' }
+    ] }));
+  } });
+  Object.assign(h.state, { job, sourcePath: '', resumeRunId: 'saved',
+    plan: { generation, upload: [], deleted: ['sub/document', 'sub/note'], upload_bytes: 0 } });
+  h.runUploadActive();
+  await until(() => !h.state.running);
+  const log = h.nodes.get('runLog').childNodes.map(n => n.textContent).join('\n');
+  assert.match(log, /sub\/document → sub\/document\.12345678\.del/);
+  assert.match(log, /sub\/note → sub\/note\.del/);
+  assert.equal(JSON.parse(h.requests.find(r => r.url.endsWith('/finish')).opt.body).deleted, 2);
+});
 
 test('type conflicts are preserved before directory batches or native uploads', async () => {
   const h = harness({ delMode: 'del', fetch: (url, opt, response) => {

@@ -1,6 +1,7 @@
 """Exercise Compose project updates through the Dockerctl HTTP endpoints."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -228,6 +229,27 @@ class ComposeUpdateTests(unittest.TestCase):
         self.assertFalse(failed["ok"])
         self.assertEqual(failed["error"], "down failed")
         self.assertEqual(self.config.read_text(encoding="utf-8"), config)
+
+    def test_remove_reports_incomplete_directory_cleanup_and_allows_retry(self):
+        config = "services: {}"
+        self.assertTrue(self.post("deploy/compose", name="demo", yaml=config)["ok"])
+        rmdir = os.rmdir
+
+        def deny_project_directory(path, *args, **kwargs):
+            if Path(path) == self.config.parent:
+                raise PermissionError("directory busy")
+            return rmdir(path, *args, **kwargs)
+
+        # Fail the last step after the YAML has already been unlinked.
+        with patch.object(os, "rmdir", side_effect=deny_project_directory):
+            result = self.post("compose/demo/remove")
+        self.assertFalse(result["ok"])
+        self.assertIn("directory busy", result["error"])
+        self.assertEqual(self.config.read_text(encoding="utf-8"), config)
+        self.assertEqual([item["name"] for item in self.projects()], ["demo"])
+        self.assertTrue(self.post("compose/demo/remove")["ok"])
+        self.assertFalse(self.config.parent.exists())
+        self.assertEqual(self.projects(), [])
 
     def test_missing_both_commands_reports_project_error_and_keeps_config(self):
         config = "services: {}"

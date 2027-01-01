@@ -641,6 +641,143 @@ exec /bin/cp "$@"''')
                 unit.read(self.root / 'etc/systemd/system' / (plugin + '-restore.service'))
                 self.assertEqual(unit['Unit']['Before'], plugin + '.service')
 
+    def test_control_restart_dispatches_to_each_installed_service(self):
+        expected = {
+            'pcbackup': ['restart pcbackup.service'],
+            'sysmon': ['restart sysmon.service'],
+            'dockerctl': ['stop dockerctl.service', 'start dockerctl.service'],
+            'motrix': ['stop motrix-web-proxy.service', 'docker stop motrix-server',
+                       'docker start motrix-server', 'restart motrix-web-proxy.service'],
+        }
+        for plugin, commands in expected.items():
+            with self.subTest(plugin=plugin):
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                self.log.write_text('')
+                out = self.lifecycle(plugin, 'restart')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                calls = [c for c in self.log.read_text().splitlines() if not c.startswith('docker inspect ')]
+                self.assertEqual(calls, commands)
+                self.assertFalse((self.backup(plugin) / 'owner/inactive').exists())
+
+    def test_control_restart_rejects_disabled_plugins_without_side_effects(self):
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                self.assertEqual(self.restore(plugin).returncode, 0)
+                self.assertEqual(self.lifecycle(plugin, 'disable').returncode, 0)
+                self.log.write_text('')
+                self.assertNotEqual(self.lifecycle(plugin, 'restart').returncode, 0)
+                self.assertTrue((self.backup(plugin) / 'owner/inactive').is_dir())
+                self.assertEqual(self.log.read_text(), '')
+
+    def test_control_restart_replaces_standalone_process(self):
+        self.state.mkdir(exist_ok=True)
+        self.stub('systemctl', 'exit 3')
+        self.stub('nohup', 'exit 0')
+        for plugin in DEPLOY:
+            with self.subTest(plugin=plugin):
+                unit = self.root / 'etc/systemd/system' / f'{plugin}.service'
+                unit.unlink(missing_ok=True)
+                pidfile = self.root / 'tmp' / plugin / 'server.pid'
+                pidfile.parent.mkdir(exist_ok=True)
+                with subprocess.Popen(['sleep', '30']) as old:
+                    try:
+                        pidfile.write_text(str(old.pid))
+                        result = self.lifecycle(plugin, 'restart')
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertNotEqual(int(pidfile.read_text()), old.pid)
+                        old.wait(timeout=2)
+                    finally:
+                        old.kill()
+
+    def test_control_restart_reports_service_failure(self):
+        for plugin in self.scripts:
+            self.assertEqual(self.restore(plugin).returncode, 0)
+        self.stub('systemctl', '''case "$1" in
+  start|restart) exit 23 ;;
+esac
+exit 0''')
+        for plugin in self.scripts:
+            with self.subTest(plugin=plugin):
+                self.assertNotEqual(self.lifecycle(plugin, 'restart').returncode, 0)
+                self.assertFalse((self.backup(plugin) / 'owner/inactive').exists())
+
+    def test_control_restart_does_not_start_motrix_after_failed_container_stop(self):
+        self.fail_motrix_stop()
+        out = self.lifecycle('motrix', 'restart', TEST_DOCKER_STATE='running')
+        self.assertNotEqual(out.returncode, 0)
+        calls = self.log.read_text().splitlines()
+        self.assertIn('docker stop motrix-server', calls)
+        self.assertNotIn('docker start motrix-server', calls)
+        self.assertNotIn('restart motrix-web-proxy.service', calls)
+
+    def test_dockerctl_restart_and_deploy_require_the_old_service_to_stop(self):
+        self.assertEqual(self.restore('dockerctl').returncode, 0)
+        self.stub('systemctl', '''echo "$*" >> "$TEST_COMMANDS"
+case "$1" in
+  stop) exit 1 ;;
+  show) echo "$TEST_STOP_STATE" ;;
+esac
+exit 0''')
+        config = self.root / 'etc/config/plugin'
+        config.parent.mkdir()
+        config.write_text('{}')
+        self.stub('plugincenter', 'exit 1')
+        for state in ('active', 'inactive'):
+            self.env['TEST_STOP_STATE'] = state
+            for action in ('restart', 'deploy'):
+                with self.subTest(state=state, action=action):
+                    self.log.write_text('')
+                    result = (self.lifecycle('dockerctl', action) if action == 'restart'
+                              else self.install_standard_package('dockerctl'))
+                    calls = self.log.read_text().splitlines()
+                    self.assertIn('stop dockerctl.service', calls)
+                    if state == 'active':
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn('start dockerctl.service', calls)
+                        self.assertNotIn('enable dockerctl.service', calls)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn('start dockerctl.service', calls)
+
+    def test_failed_service_unit_write_stops_before_daemon_reload(self):
+        self.stub('cat', 'exit 23')
+        for plugin in ('pcbackup', 'dockerctl'):
+            with self.subTest(plugin=plugin):
+                self.log.write_text('')
+                result = self.lifecycle(plugin, 'postinstall')
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertEqual(self.log.read_text(), '')
+
+    def test_service_registration_errors_reach_install_upgrade_and_boot_restore(self):
+        config = self.root / 'etc/config/plugin'
+        config.parent.mkdir()
+        config.write_text('{}')
+        self.stub('plugincenter', 'exit 1')
+        self.stub('systemctl', '''echo "$*" >> "$TEST_COMMANDS"
+if [ "$*" = "$TEST_FAILED_COMMAND" ]; then exit 17; fi
+exit 0''')
+        for plugin in ('pcbackup', 'dockerctl'):
+            actions = ['install', 'restore']
+            if plugin == 'pcbackup':
+                actions.append('postupgrade')
+            for failure in ('daemon-reload', f'enable {plugin}.service'):
+                self.env['TEST_FAILED_COMMAND'] = failure
+                for action in actions:
+                    with self.subTest(plugin=plugin, failure=failure, action=action):
+                        self.log.write_text('')
+                        if action == 'install':
+                            result = self.install_standard_package(plugin)
+                        elif action == 'restore':
+                            result = self.restore(plugin)
+                        else:
+                            result = self.lifecycle(plugin, action)
+                        self.assertEqual(result.returncode, 17, result.stderr)
+                        # A later daemon-reload for the restore unit must not mask
+                        # a failure already ignored by the main unit installer.
+                        calls = self.log.read_text().splitlines()
+                        self.assertEqual(calls.count(failure), 1)
+                        self.assertEqual(calls[-1], failure)
+
     def test_deployment_installs_the_packaged_control_without_a_stale_generated_copy(self):
         for plugin in DEPLOY:
             with self.subTest(plugin=plugin):

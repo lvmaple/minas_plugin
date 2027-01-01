@@ -60,7 +60,7 @@ cp "${HOME_DIR}/src/ui/icon.png" "$ICON_DST"
 chown "${USER_NAME}:${USER_NAME}" "$ICON_DST" 2>/dev/null || true
 
 echo "==> [4/7] 启动服务（systemd；先停旧进程，确保加载新代码）"
-sh "${HOME_DIR}/scripts/control" stop 2>/dev/null || true
+sh "${HOME_DIR}/scripts/control" stop
 if [ -d "/tmp/${PLUGIN}/compose" ]; then
     mkdir -p "${BACKUP_DIR}/compose"
     for old_project in "/tmp/${PLUGIN}/compose/"*; do

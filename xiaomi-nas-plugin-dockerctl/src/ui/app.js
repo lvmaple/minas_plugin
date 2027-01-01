@@ -53,12 +53,26 @@ document.querySelectorAll("[data-goto]").forEach(function(el){
 });
 
 // ==================== DRAWER ====================
-function openDrawer(title,html){
+function loadDrawer(title,endpoint,render){
+  var isCurrent=beginQuery("drawer");
   $("drawer-title").textContent=title;
-  $("drawer-body").innerHTML=html;
+  $("drawer-body").innerHTML='<div class="empty">加载中…</div>';
   $("drawer").classList.add("open");
+  fetchJSON(apiUrl(endpoint)).then(function(data){
+    if(!isCurrent())return;
+    if(data.error){
+      $("drawer-body").innerHTML='<div class="empty">查询失败（'+esc(data.error)+'）</div>';
+      return;
+    }
+    render(data);
+  }).catch(function(){
+    if(isCurrent())$("drawer-body").innerHTML='<div class="empty">加载失败</div>';
+  });
 }
-function closeDrawer(){$("drawer").classList.remove("open");}
+function closeDrawer(){
+  delete latestQueries.drawer;
+  $("drawer").classList.remove("open");
+}
 $("drawer-x").addEventListener("click",closeDrawer);
 $("drawer-close").addEventListener("click",closeDrawer);
 
@@ -276,9 +290,8 @@ function doAction(id,act){
 }
 
 function openContainerDetail(id,name){
-  openDrawer(name||id,'<div class="empty">加载中…</div>');
-  fetchJSON(apiUrl("containers/"+encodeURIComponent(id))).then(function(d){
-    var c=d.detail||{};
+  loadDrawer(name||id,"containers/"+encodeURIComponent(id),function(d){
+    var c=d.detail;
     var state=(c.State&&c.State.Status)||"";
     var cfg=c.Config||{};
     var livePorts=(c.NetworkSettings&&c.NetworkSettings.Ports)||{};
@@ -309,21 +322,14 @@ function openContainerDetail(id,name){
       '<div class="d-section"><h3>日志</h3>'+
       '<button class="btn btn-sm btn-primary" id="btn-load-logs">加载日志</button>'+
       '<div class="log-box" id="log-box" style="margin-top:8px">点击「加载日志」查看</div></div>';
-    $("drawer-title").textContent=name||id;
     var lb=$("btn-load-logs");
     if(lb)lb.addEventListener("click",function(){showLogs(id,name);});
-  }).catch(function(){
-    $("drawer-body").innerHTML='<div class="empty">加载失败</div>';
   });
 }
 
 function showLogs(id,name){
-  openDrawer("日志 · "+(name||id),'<div class="empty">加载中…</div>');
-  fetchJSON(apiUrl("containers/"+encodeURIComponent(id)+"/logs?tail=300")).then(function(d){
-    var text=d.logs||d.error||"(空)";
-    $("drawer-body").innerHTML='<div class="log-box">'+esc(text)+"</div>";
-  }).catch(function(){
-    $("drawer-body").innerHTML='<div class="empty">加载失败</div>';
+  loadDrawer("日志 · "+(name||id),"containers/"+encodeURIComponent(id)+"/logs?tail=300",function(d){
+    $("drawer-body").innerHTML='<div class="log-box">'+esc(d.logs||"(空)")+"</div>";
   });
 }
 
@@ -341,9 +347,8 @@ function fmtSize(b){
 // ==================== IMAGE DETAIL (drawer) ====================
 function openImageDetail(id,name){
   var title=(name&&name!==id)?name:(id||"").replace("sha256:","").slice(0,16);
-  openDrawer(title,'<div class="empty">加载中…</div>');
-  fetchJSON(apiUrl("images/"+encodeURIComponent(id))).then(function(d){
-    var c=d.detail||{};
+  loadDrawer(title,"images/"+encodeURIComponent(id),function(d){
+    var c=d.detail;
     var cfg=c.Config||{};
     var rootfs=c.RootFS||{};
     var joinLines=function(arr){return (arr||[]).map(esc).join("<br>")||"—";};
@@ -371,9 +376,6 @@ function openImageDetail(id,name){
       '<div class="d-section"><h3>标签</h3><div class="kv"><div class="v">'+labels+"</div></div></div>"+
       '<div class="d-section"><h3>层信息（'+(rootfs.Layers||[]).length+" 层）</h3><div class=\"kv\"><div class=\"v\">"+layers+"</div></div></div>"+
       '<div class="d-section"><h3>仓库摘要</h3><div class="kv"><div class="v">'+joinLines(c.RepoDigests)+"</div></div></div>";
-    $("drawer-title").textContent=title;
-  }).catch(function(){
-    $("drawer-body").innerHTML='<div class="empty">加载失败</div>';
   });
 }
 

@@ -27,6 +27,7 @@ lifecycle="$(dirname "$0")/plugin-lifecycle.sh"
 
 case "$1" in
   postinstall|start) _start; exit $? ;;
+  restart) _stop && _start; exit $? ;;
   status)
     if [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ] &&
         systemctl is-active --quiet "$service"; then

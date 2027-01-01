@@ -24,7 +24,7 @@ DATA_DIR="/data/backup/plugins/pcbackup/state"
 
 _write_unit() {
   mkdir -p "$LOGDIR"
-  cat > "/etc/systemd/system/${PLUGIN_NAME}.service" <<UNIT
+  cat > "/etc/systemd/system/${PLUGIN_NAME}.service" <<UNIT || return $?
 [Unit]
 Description=${PLUGIN_NAME} service (PC incremental backup)
 After=network.target
@@ -44,8 +44,8 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
-  systemctl enable "${PLUGIN_NAME}.service" 2>/dev/null
+  systemctl daemon-reload || return $?
+  systemctl enable "${PLUGIN_NAME}.service"
 }
 
 _start() {
@@ -56,6 +56,9 @@ _start() {
   mkdir -p "$LOGDIR" "$DATA_DIR"
   if [ -f "/etc/systemd/system/${PLUGIN_NAME}.service" ]; then
     systemctl restart "${PLUGIN_NAME}.service"; return $?
+  fi
+  if [ "${1:-}" = restart ]; then
+    _stop || return $?
   fi
   PLUG_PORT="$PORT" PCBACKUP_DATA="$DATA_DIR" nohup /usr/bin/python3 "$HTTPD" \
     >>"$LOGDIR/server.log" 2>&1 &
@@ -90,12 +93,12 @@ lifecycle="$(dirname "$0")/plugin-lifecycle.sh"
 
 case "$1" in
     preinstall)  mkdir -p "$LOGDIR"; exit 0 ;;
-    postinstall)
+    postinstall|postupgrade)
         _prepare_data || exit $?
-        _write_unit
+        _write_unit || exit $?
         [ "${PLUG_SKIP_SERVICE_START:-0}" = 1 ] && exit 0
         _start; exit $? ;;
-    start)  _start; exit $? ;;
+    start|restart) _start "$1"; exit $? ;;
     status)
         if systemctl is-active --quiet "${PLUGIN_NAME}.service" 2>/dev/null; then
             echo "running"; exit 0
@@ -105,10 +108,5 @@ case "$1" in
         fi
         echo "stopped"; exit 1 ;;
     preupgrade)  exit 0 ;;
-    postupgrade)
-        _prepare_data || exit $?
-        _write_unit
-        [ "${PLUG_SKIP_SERVICE_START:-0}" = 1 ] && exit 0
-        _start; exit $? ;;
     *) exit 0 ;;
 esac

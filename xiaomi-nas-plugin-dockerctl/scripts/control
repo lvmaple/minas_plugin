@@ -31,7 +31,7 @@ case "$1" in
     preinstall)  mkdir -p "$LOGDIR"; exit 0 ;;
     postinstall)
         mkdir -p "$LOGDIR"
-        cat > "/etc/systemd/system/${PLUGIN_NAME}.service" <<UNIT
+        cat > "/etc/systemd/system/${PLUGIN_NAME}.service" <<UNIT || exit $?
 [Unit]
 Description=${PLUGIN_NAME} service
 After=network.target
@@ -49,12 +49,12 @@ Environment=SKOPEO_BIN=${SKOPEO_BIN}
 [Install]
 WantedBy=multi-user.target
 UNIT
-        systemctl daemon-reload
-        systemctl enable "${PLUGIN_NAME}.service"
+        systemctl daemon-reload || exit $?
+        systemctl enable "${PLUGIN_NAME}.service" || exit $?
         [ "${PLUG_SKIP_SERVICE_START:-0}" = 1 ] && exit 0
         _start; exit $? ;;
     start)  _start; exit $? ;;
-    restart)  _stop; _start; exit $? ;;
+    restart)  _stop && _start; exit $? ;;
     status)
         if [ -f "$LOGDIR/server.pid" ] && kill -0 "$(cat "$LOGDIR/server.pid")" 2>/dev/null; then
             echo "running"; exit 0

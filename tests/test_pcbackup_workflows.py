@@ -404,6 +404,423 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertEqual(Path(str(path) + ".del").read_bytes(), b"hello")
 
+    def test_delete_marker_preserves_live_same_size_del_file_and_survives_retry(self):
+        source = self.seed("sub/notes", b"first")
+        active = self.seed("sub/notes.del", b"other")
+        files = [{"p": "sub/notes.del", "s": 5, "m": self.mtime}]
+        plan = self.scan(files)
+        self.assertEqual((plan["skipped"], plan["deleted"]), (1, ["sub/notes"]))
+        info = self.checkpoint(plan)
+        args = {"paths": plan["deleted"], "generation": plan["generation"], "mode": "del"}
+        code, result = self.request("deleted", args)
+        self.assertEqual(code, 200)
+        self.assertEqual(active.read_bytes(), b"other")
+        self.assertFalse(source.exists())
+        archive = result[0]["archive"]
+        self.assertRegex(archive, r"^sub/notes\.[0-9a-f]{8}\.del$")
+        self.assertEqual((Path(self.job["destination"]) / archive).read_bytes(), b"first")
+        self.assertEqual(self.request("deleted", args)[1][0]["status"], "ignored")
+        self.assertEqual(len(list(active.parent.iterdir())), 2)
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        self.assertEqual(self.scan(files)["skipped"], 1)
+        self.assertEqual(active.read_bytes(), b"other")
+
+    def test_delete_marker_does_not_overwrite_an_unmanaged_file(self):
+        source = self.seed("report")
+        protected = source.with_suffix(".del")
+        protected.write_bytes(b"private")
+        code, result = backend.tombstone(self.job, ["report"])
+        self.assertEqual(code, 200)
+        self.assertEqual(protected.read_bytes(), b"private")
+        self.assertEqual((protected.parent / result[0]["archive"]).read_bytes(), b"hello")
+
+    def test_delete_marker_keeps_only_latest_after_reupload_and_mirror_recovery(self):
+        sources = ["sub/plain", "sub/managed", "sub/unmanaged"]
+        for rel in sources:
+            self.seed(rel, b"first")
+        managed = self.seed("sub/managed.del", b"other")
+        unmanaged = managed.parent / "unmanaged.del"
+        unmanaged.write_bytes(b"saved")
+        live = [{"p": "sub/managed.del", "s": 5, "m": self.mtime}]
+
+        def remove_sources():
+            plan = self.scan(live)
+            self.assertCountEqual(plan["deleted"], sources)
+            info = self.checkpoint(plan)
+            code, results = backend.tombstone(self.job, plan["deleted"])
+            self.assertEqual(code, 200)
+            self.assertEqual([r["status"] for r in results], ["renamed"] * len(sources))
+            self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+            self.assertEqual(managed.read_bytes(), b"other")
+            self.assertEqual(unmanaged.read_bytes(), b"saved")
+            return {r["p"]: r.get("archive", r["p"] + ".del") for r in results}
+
+        archives = remove_sources()
+        self.assertEqual(archives["sub/plain"], "sub/plain.del")
+        root = Path(self.job["destination"])
+        for name in archives.values():
+            self.assertEqual((root / name).read_bytes(), b"first")
+        backend.compact_manifest(self.job)
+        Path(backend.manifest_paths(self.job)[0]).unlink()
+        for path in Path(backend.runs_dir(self.job)).glob("*"):
+            path.unlink()
+        backend._MANIFEST_CACHE.clear()
+        plan = self.scan(live + [{"p": rel, "s": 5, "m": self.mtime} for rel in sources])
+        self.assertCountEqual(plan["upload"], [[rel, 5] for rel in sources])
+        info = self.checkpoint(plan)
+        for rel in sources:
+            self.native(rel, b"again")
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(remove_sources(), archives)
+        self.assertEqual(len(list(managed.parent.iterdir())), len(sources) + 2)
+        for name in archives.values():
+            self.assertEqual((root / name).read_bytes(), b"again")
+
+    def test_delete_marker_without_live_files_survives_direct_delete_and_mirror_recovery(self):
+        source = self.seed("notes.txt", b"first")
+        archive = source.with_name("notes.txt.del")
+        self.assertEqual(backend.tombstone(self.job, ["notes.txt"])[0], 200)
+        # No active file remains. The data directory mirror alone must be sufficient.
+        backend.compact_manifest(self.job)
+        Path(backend.manifest_paths(self.job)[0]).unlink()
+        for path in Path(backend.runs_dir(self.job)).glob("*"):
+            path.unlink()
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(self.scan([])["deleted"], [])
+        self.seed("notes.txt", b"second")
+        self.assertEqual(backend.tombstone(self.job, ["notes.txt"], "delete")[0], 200)
+        self.assertFalse(source.exists())
+        self.assertEqual(archive.read_bytes(), b"first")
+        self.seed("notes.txt", b"third")
+        self.assertEqual(backend.tombstone(self.job, ["notes.txt"])[0], 200)
+        self.assertEqual(list(source.parent.glob("notes.txt*.del")), [archive])
+        self.assertEqual(archive.read_bytes(), b"third")
+
+    def test_delete_marker_protects_user_changes_even_with_same_size_and_mtime(self):
+        for rel in ("replaced", "edited", "large"):
+            with self.subTest(rel=rel):
+                prefix = b"x" * (128 * 1024) if rel == "large" else b""
+                source = self.seed(rel, prefix + b"first")
+                self.assertEqual(backend.tombstone(self.job, [rel])[0], 200)
+                archive = source.with_suffix(".del")
+                mtime = archive.stat().st_mtime_ns
+                if rel == "replaced":
+                    source.write_bytes(b"local")
+                    os.replace(source, archive)
+                else:
+                    archive.write_bytes(prefix + b"local")
+                os.utime(archive, ns=(mtime, mtime))
+                self.seed(rel, b"again")
+                backend._MANIFEST_CACHE.clear()
+                code, results = backend.tombstone(self.job, [rel])
+                self.assertEqual(code, 200)
+                self.assertEqual(archive.read_bytes(), prefix + b"local")
+                self.assertEqual((source.parent / results[0]["archive"]).read_bytes(), b"again")
+
+    def test_delete_marker_cannot_be_adopted_as_a_new_pc_file_with_same_metadata(self):
+        source = self.seed("notes", b"first")
+        self.assertEqual(backend.tombstone(self.job, ["notes"])[0], 200)
+        self.seed("notes", b"again")
+        plan = self.scan([{"p": "notes.del", "s": 5, "m": self.mtime}])
+        self.assertEqual((plan["adopted"], plan["upload"]), (0, [["notes.del", 5]]))
+        info = self.checkpoint(plan)
+        self.assertEqual(plan["deleted"], ["notes"])
+        code, results = backend.tombstone(self.job, plan["deleted"])
+        self.assertEqual(code, 200)
+        self.native("notes.del", b"other")
+        self.assertEqual(source.with_suffix(".del").read_bytes(), b"other")
+        self.assertEqual((source.parent / results[0]["archive"]).read_bytes(), b"again")
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+
+    def check_delete_marker_collision(self, rel, *, previous=True, browser=False):
+        root = self.seed("notes", b"first").parent
+        if previous:
+            plan = self.scan([])
+            info = self.checkpoint(plan)
+            self.assertEqual(backend.tombstone(self.job, plan["deleted"])[0], 200)
+            self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+            self.assertEqual((root / "notes.del").read_bytes(), b"first")
+
+        files = [{"p": rel, "s": 5, "m": self.mtime}]
+        plan = self.scan(files)
+        self.assertEqual(plan["deleted"], [] if previous else ["notes"])
+        self.assertEqual(plan["upload"], [[rel, 5]])
+        info = self.checkpoint(plan, browser=browser)
+        backend._SCAN_STATE.clear()
+        backend._MANIFEST_CACHE.clear()
+        backend._RESUME_ID_CACHE.clear()
+        resumed = backend.resume_status(self.job)[1]["plan"]
+        if resumed["deleted"]:
+            self.assertEqual(backend.tombstone(self.job, resumed["deleted"])[0], 200)
+        if resumed["type_archives"]:
+            self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"])[0], 200)
+        if browser:
+            self.assertEqual(backend.put_chunk(self.job, rel, 0, b"other")[0], 200)
+            self.assertEqual(backend.commit_file(self.job, rel, 5, self.mtime)[0], 200)
+        else:
+            self.assertEqual(self.request("mkdirs", {"paths": [rel], "generation": info["generation"]})[0], 200)
+            self.native(rel, b"other")
+        if resumed["type_archives"]:
+            backend._MANIFEST_CACHE.clear()
+            self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"]), (200, {"archived": 0}))
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        self.assertEqual((root / rel).read_bytes(), b"other")
+        archives = list(root.glob("notes.*.del"))
+        self.assertEqual([p.read_bytes() for p in archives], [b"first"])
+
+        # The next deletion must replace the relocated archive, not the PC file.
+        backend._MANIFEST_CACHE.clear()
+        self.seed("notes", b"again")
+        plan = self.scan(files)
+        self.assertEqual((plan["deleted"], plan["skipped"]), (["notes"], 1))
+        info = self.checkpoint(plan)
+        self.assertEqual(backend.tombstone(self.job, plan["deleted"])[0], 200)
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        self.assertEqual(list(root.glob("notes.*.del")), archives)
+        self.assertEqual(archives[0].read_bytes(), b"again")
+        self.assertEqual((root / rel).read_bytes(), b"other")
+
+    def test_delete_marker_moves_aside_for_later_native_file(self):
+        self.check_delete_marker_collision("notes.del")
+
+    def test_delete_marker_moves_aside_for_later_browser_file(self):
+        self.check_delete_marker_collision("notes.del", browser=True)
+
+    def test_delete_marker_moves_aside_for_later_directory(self):
+        self.check_delete_marker_collision("notes.del/hello")
+
+    def test_delete_marker_reserves_pending_directory_after_restart(self):
+        self.check_delete_marker_collision("notes.del/hello", previous=False)
+
+    def test_delete_marker_repeated_deletion_frees_directory_and_keeps_only_latest(self):
+        root = self.seed("notes", b"first").parent
+        self.assertEqual(backend.tombstone(self.job, ["notes"])[0], 200)
+        self.seed("notes", b"again")
+        rel = "notes.del/sub/file"
+        plan = self.scan([{"p": rel, "s": 5, "m": self.mtime}])
+        info = self.checkpoint(plan, browser=True)
+        archive = root / plan["type_archives"]["notes.del"]
+        self.assertEqual(backend.tombstone(self.job, plan["deleted"])[0], 200)
+        self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"]), (200, {"archived": 0}))
+        self.assertEqual(backend.put_chunk(self.job, rel, 0, b"other")[0], 200)
+        self.assertEqual(backend.commit_file(self.job, rel, 5, self.mtime)[0], 200)
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        self.assertEqual(list(root.glob("notes.*.del")), [archive])
+        self.assertEqual((archive.read_bytes(), (root / rel).read_bytes()), (b"again", b"other"))
+
+    def test_delete_marker_recovers_rename_before_journal_without_dropping_live_source(self):
+        source = self.seed("notes", b"first")
+        self.assertEqual(backend.tombstone(self.job, ["notes"])[0], 200)
+        self.seed("notes", b"again")
+        files = [{"p": p, "s": 5, "m": self.mtime} for p in ("notes", "notes.del")]
+        plan = self.scan(files)
+        info = self.checkpoint(plan)
+        archive = source.parent / plan["type_archives"]["notes.del"]
+        self.assertEqual(source.with_suffix(".del").read_bytes(), b"first")
+        with patch.object(backend, "_run_append", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                backend.prepare_type_conflicts(self.job, info["run_id"])
+        self.assertEqual(archive.read_bytes(), b"first")
+        backend._MANIFEST_CACHE.clear()
+        backend._SCAN_STATE.clear()
+        self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"]), (200, {"archived": 0}))
+        self.native("notes.del", b"other")
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(self.scan(files)["skipped"], 2)
+        self.assertEqual(source.read_bytes(), b"again")
+        self.assertEqual(list(source.parent.glob("notes.*.del")), [archive])
+        self.assertEqual(backend.load_manifest(self.job)["delete_archives"]["notes"]["path"], archive.name)
+
+    def test_delete_marker_cannot_be_overwritten_by_unprepared_uploads(self):
+        source = self.seed("notes", b"first")
+        self.assertEqual(backend.tombstone(self.job, ["notes"])[0], 200)
+        plan = self.scan([{"p": "notes.del", "s": 5, "m": self.mtime}])
+        plan["type_archives"] = {}  # A checkpoint saved before archive migration was supported.
+        self.checkpoint(plan)
+        upload = self.native("notes.del", finish=False)
+        stage = Path(backend.USER_DATA_ROOT) / ".temp_upload_dir" / upload["ready_name"]
+        stage.write_bytes(b"other")
+        code, _ = backend.finalize_native_upload(self.job, {"p": "notes.del", "token": upload["token"]})
+        self.assertEqual(code, 409)
+        self.assertEqual(backend.put_chunk(self.job, "notes.del", 0, b"other")[0], 200)
+        self.assertEqual(backend.commit_file(self.job, "notes.del", 5, self.mtime)[0], 409)
+        self.assertEqual(source.with_suffix(".del").read_bytes(), b"first")
+
+    def test_delete_marker_rejects_modified_archive_or_occupied_migration_target(self):
+        source = self.seed("notes", b"first")
+        self.assertEqual(backend.tombstone(self.job, ["notes"])[0], 200)
+        plan = self.scan([{"p": "notes.del", "s": 5, "m": self.mtime}])
+        info = self.checkpoint(plan)
+        marker = source.with_suffix(".del")
+        target = source.parent / plan["type_archives"]["notes.del"]
+        target.write_bytes(b"local")
+        self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"])[0], 409)
+        self.assertEqual((marker.read_bytes(), target.read_bytes()), (b"first", b"local"))
+        target.unlink()
+        marker.write_bytes(b"saved")
+        os.utime(marker, ns=(self.mtime * 1000000, self.mtime * 1000000))
+        self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"])[0], 409)
+        self.assertEqual(marker.read_bytes(), b"saved")
+        self.assertFalse(target.exists())
+
+    def test_delete_marker_reserves_a_pending_upload_before_renaming(self):
+        source = self.seed("report", b"first")
+        plan = self.scan([{"p": "report.del", "s": 5, "m": self.mtime}])
+        self.assertEqual((plan["deleted"], plan["upload"]), (["report"], [["report.del", 5]]))
+        info = self.checkpoint(plan)
+        # Restart between checkpoint and the first deletion batch.
+        backend._SCAN_STATE.clear()
+        backend._MANIFEST_CACHE.clear()
+        backend._RESUME_ID_CACHE.clear()
+        code, results = self.request("deleted", {
+            "paths": plan["deleted"], "generation": info["generation"], "mode": "del"})
+        self.assertEqual(code, 200)
+        self.native("report.del", b"other")
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        self.assertEqual(source.with_suffix(".del").read_bytes(), b"other")
+        archive = source.parent / results[0].get("archive", "report.del")
+        self.assertEqual(archive.read_bytes(), b"first")
+
+    def set_excludes(self, patterns):
+        code, result = backend.update_job(self.job["id"], {"exclude": patterns})
+        self.assertEqual(code, 200, result)
+        self.job = backend.load_jobs()[self.job["id"]]
+
+    def test_unexcluded_files_require_upload_without_disabling_unrelated_adoption(self):
+        kept = [self.seed("old%d.tmp" % i, b"first") for i in (0, 2, 1500, 2000)]
+        self.set_excludes(["*.tmp"])
+        info = self.checkpoint(self.scan([]))
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        self.set_excludes([])
+        existing = Path(self.job["destination"]) / "new.txt"
+        existing.write_bytes(b"other")
+        os.utime(existing, (self.mtime / 1000, self.mtime / 1000))
+        files = [{"p": p.name, "s": 5, "m": self.mtime + delta}
+                 for p, delta in zip(kept + [existing], (0, 2, 1500, 2000, 1500))]
+        backend._MANIFEST_CACHE.clear()
+        plan = self.scan(files)
+        self.assertEqual((plan["adopted"], plan["deleted"]), (1, []))
+        self.assertEqual({p for p, _ in plan["upload"]}, {p.name for p in kept})
+        info = self.checkpoint(plan, prune=True)
+        for file in files[:-1]:
+            self.native(file["p"], b"after", file["m"])
+        self.assertEqual(backend.finish_run(self.job, self.stats(info, prune_excluded=True))[1]["status"], "ok")
+        self.assertTrue(all(p.read_bytes() == b"after" for p in kept))
+        self.assertEqual(existing.read_bytes(), b"other")
+        self.assertEqual(self.scan(files)["skipped"], len(files))
+
+    def test_directory_globs_keep_matches_out_of_deletions(self):
+        for name in ("sub/build-release/a", "tmp8/b", "x/[tmp]1/c", "normal/d"):
+            self.seed(name)
+        self.set_excludes(["build*/", "tmp?/", "[tmp]?/"])
+        plan = self.scan([])
+        self.assertEqual(plan["deleted"], ["normal/d"])
+        self.assertEqual(plan["excluded_kept"], 3)
+        for name in ("sub/build-release", "tmp88/b", "m1/c", "BUILD-release/a"):
+            self.assertFalse(backend._match_excludes(name, self.job["exclude"]))
+
+    def test_excluded_file_blocking_directory_moves_once_and_remains_prunable(self):
+        old = self.seed("cache", b"old")
+        self.set_excludes(["cache"])
+        info = self.checkpoint(self.scan([]))
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        self.set_excludes([])
+        files = [{"p": rel, "s": 3, "m": self.mtime} for rel in ("cache/a", "cache/sub/b")]
+        plan = self.scan(files)
+        self.assertEqual((plan["deleted"], list(plan["type_archives"])), ([], ["cache"]))
+        archive = plan["type_archives"]["cache"]
+        self.assertEqual(old.read_bytes(), b"old")
+        info = self.checkpoint(plan, prune=True)
+        with patch.object(backend, "_run_append", side_effect=OSError("journal unavailable")):
+            with self.assertRaises(OSError):
+                backend.prepare_type_conflicts(self.job, info["run_id"])
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"]), (200, {"archived": 0}))
+        archived = old.parent / archive
+        self.assertEqual(archived.read_bytes(), b"old")
+        self.assertEqual(backend.load_manifest(self.job)["excluded"], [archive])
+        self.assertEqual(backend.mkdirs_for_job(self.job, [f["p"] for f in files])[0], 200)
+        for f in files:
+            self.native(f["p"], b"new")
+        self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"]), (200, {"archived": 0}))
+        backend._MANIFEST_CACHE.clear()
+        self.assertEqual(backend.load_manifest(self.job)["excluded"], [archive])
+        self.assertEqual(backend.finish_run(self.job, self.stats(info, prune_excluded=True))[1]["status"], "ok")
+        self.assertFalse(archived.exists())
+        self.assertEqual((old / "a").read_bytes(), b"new")
+        self.assertEqual((old / "sub/b").read_bytes(), b"new")
+
+    def test_excluded_file_can_become_directory_with_rule_still_active(self):
+        old = self.seed("cache", b"old")
+        self.set_excludes(["cache"])
+        info = self.checkpoint(self.scan([]))
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        plan = self.scan([{"p": "cache/data", "s": 5, "m": self.mtime}])
+        info = self.checkpoint(plan)
+        self.assertEqual(backend.prepare_type_conflicts(self.job, info["run_id"]), (200, {"archived": 1}))
+        self.native("cache/data")
+        self.assertEqual(backend.finish_run(self.job, self.stats(info))[1]["status"], "ok")
+        backend._MANIFEST_CACHE.clear()
+        archive = plan["type_archives"]["cache"]
+        self.assertEqual(backend.load_manifest(self.job)["excluded"], [archive])
+        self.assertEqual((old.parent / archive).read_bytes(), b"old")
+        self.assertEqual((old / "data").read_bytes(), b"hello")
+
+    def test_revoked_native_upload_is_collectible_after_exclusion_but_not_on_cancel(self):
+        files = [{"p": "movie.bin", "s": 8, "m": self.mtime}]
+        plan = self.scan(files)
+        info = self.checkpoint(plan)
+        upload = self.native("movie.bin", b"original", finish=False)
+        temp = Path(backend.USER_DATA_ROOT) / ".temp_upload_dir" / upload["temp_name"]
+        temp.write_bytes(b"part")
+        self.assertEqual(backend.finish_run(self.job, self.stats(info, cancelled=True))[1]["status"], "cancelled")
+        self.assertEqual(backend.cleanup_native_uploads(time.time() + 9 * 86400), 0)
+        self.assertTrue(temp.exists())
+        self.set_excludes(["*.bin"])
+        again = self.checkpoint(self.scan([]))
+        self.assertEqual(backend.finish_run(self.job, self.stats(again))[1]["status"], "ok")
+        self.assertEqual(backend.finalize_native_upload(self.job, {"p": "movie.bin", "token": upload["token"]})[0], 409)
+        self.assertEqual(backend.cleanup_native_uploads(time.time() + 6 * 86400), 0)
+        self.assertTrue(temp.exists())
+        self.assertEqual(backend.cleanup_native_uploads(time.time() + 8 * 86400), 1)
+        self.assertFalse(temp.exists())
+
+    def test_native_retirement_retries_if_ledger_write_fails(self):
+        self.checkpoint(self.scan([{"p": "old", "s": 5, "m": self.mtime}]))
+        upload = self.native("old", finish=False)
+        stage = Path(backend.USER_DATA_ROOT) / ".temp_upload_dir" / upload["temp_name"]
+        stage.write_bytes(b"part")
+        self.scan([], replace_resume=True)
+        later = time.time() + 8 * 86400
+        receipt = Path(backend._native_record_path(self.job, "old"))
+        with patch.object(backend, "_save_json", side_effect=OSError("ledger unavailable")) as save:
+            self.assertEqual(backend.cleanup_native_uploads(later), 0)
+            self.assertIn("native-retired", save.call_args[0][0])
+        self.assertEqual(stage.read_bytes(), b"part")
+        self.assertTrue(receipt.is_file())
+        self.assertEqual(backend.cleanup_native_uploads(later), 1)
+        self.assertFalse(receipt.exists())
+        self.assertFalse(stage.exists())
+
+    def test_rescan_without_abandoned_file_preserves_new_upload_and_backup(self):
+        kept = self.seed("keep")
+        files = [{"p": rel, "s": 5, "m": self.mtime} for rel in ("keep", "old")]
+        self.checkpoint(self.scan(files))
+        old = self.native("old", finish=False)
+        stage = Path(backend.USER_DATA_ROOT) / ".temp_upload_dir"
+        (stage / old["ready_name"]).write_bytes(b"hello")
+        new = self.scan([files[0], dict(files[1], p="new")], replace_resume=True)
+        self.checkpoint(new)
+        current = self.native("new", finish=False)
+        (stage / current["ready_name"]).write_bytes(b"world")
+        self.assertEqual(backend.cleanup_native_uploads(time.time() + 8 * 86400), 1)
+        self.assertFalse((stage / old["ready_name"]).exists())
+        self.assertEqual((stage / current["ready_name"]).read_bytes(), b"world")
+        self.assertEqual(kept.read_bytes(), b"hello")
+        self.assertEqual(backend.finalize_native_upload(self.job, {"p": "new", "token": current["token"]})[0], 200)
+
     def test_all_source_files_excluded_can_still_be_cleaned(self):
         path = self.seed("old.tmp")
         self.job["exclude"] = ["*.tmp"]

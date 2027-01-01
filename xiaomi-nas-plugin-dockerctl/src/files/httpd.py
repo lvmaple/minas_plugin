@@ -53,6 +53,21 @@ def run_docker(args, timeout=TIMEOUT, *, merge_stderr=False):
     return _run_cli([DOCKER_BIN, *args], timeout, merge_stderr=merge_stderr)
 
 
+def _inspect_detail(ref):
+    code, out, err = run_docker(["inspect", ref], timeout=10)
+    if code:
+        return {"detail": {}, "error": err or "Docker 详情查询失败"}
+    try:
+        detail = json.loads(out)
+        if isinstance(detail, list) and detail:
+            detail = detail[0]
+    except ValueError:
+        detail = None
+    if not isinstance(detail, dict) or not detail:
+        return {"detail": {}, "error": "Docker 未返回有效的详情"}
+    return {"detail": detail, "error": ""}
+
+
 def _compose_cli():
     # Check availability before running a project operation. An invalid YAML or
     # failed deployment must not be retried with a different Compose binary.
@@ -116,6 +131,18 @@ def _down_compose(name, yml_path, remove):
             if _compose_containers(name, yml_path):
                 raise OSError("仍有项目容器未移除，请检查后重新停止")
     return code, out, err
+
+
+def _remove_compose_project(proj_dir, yml_path):
+    # Keep the project visible for a retry even if rmtree removes the YAML first.
+    with tempfile.TemporaryDirectory(dir=COMPOSE_DIR) as staging:
+        saved = shutil.copy2(yml_path, os.path.join(staging, "saved.yml"))
+        try:
+            shutil.rmtree(proj_dir)
+        except OSError:
+            if not os.path.lexists(yml_path):
+                os.replace(saved, yml_path)
+            raise
 
 
 def _cleanup_failed_compose(name, yml_path, before=None):
@@ -335,31 +362,47 @@ def _stream_pull(args, task_id, timeout=1800, binary=None, env=None):
         return 1, "", str(e)
     with PULL_TASK["lock"]:
         t = PULL_TASK["task"]
-        if t and t["id"] == task_id:
-            t["proc"] = p
+        if t:
+            if t["id"] == task_id and t["status"] == "running":
+                t["proc"] = p
+            else:
+                # Cancellation may arrive before Popen returns.
+                p.kill()
     collected = []
-    deadline = time.time() + timeout
+    timed_out = False
+
+    # A stalled pull can block both readline() and wait() without any output.
+    def expire():
+        nonlocal timed_out
+        if p.poll() is None:
+            timed_out = True
+            p.kill()
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
     try:
         for raw in p.stdout:
-            if time.time() > deadline:
-                p.kill()
-                return 1, "\n".join(collected), "timeout"
             for frag in re.split(r"[\r\n]+", raw):
                 frag = frag.strip()
                 if frag:
                     collected.append(frag)
                     with PULL_TASK["lock"]:
                         t = PULL_TASK["task"]
-                        if t and t["id"] == task_id:
+                        if t and t["id"] == task_id and t["status"] == "running":
                             t["frames"] = (t["frames"] + [frag])[-12:]
                             t["updated"] = time.time()
-        p.wait(timeout=30)
+        p.wait()
     except Exception as e:
-        try:
-            p.kill()
-        except Exception:
-            pass
+        p.kill()
+        p.wait()
         return 1, "\n".join(collected), str(e)
+    finally:
+        timer.cancel()
+        timer.join()
+        p.stdout.close()
+    if timed_out:
+        return 1, "\n".join(collected), "timeout"
     return p.returncode, "\n".join(collected), ""
 
 
@@ -592,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
             if not tail.isdigit():
                 tail = "200"
             code, out, err = run_docker(["logs", "--tail", tail, cid], timeout=20, merge_stderr=True)
-            self._json({"logs": out, "error": err if code else ""})
+            self._json({"logs": out, "error": (err or "容器日志查询失败") if code else ""})
             return
 
         m = re.fullmatch(r"/api/containers/([^/]+)/stats", path)
@@ -615,14 +658,7 @@ class Handler(BaseHTTPRequestHandler):
             cid = unquote(m.group(1))
             if not safe_name(cid):
                 self._json({"error": "invalid id"}, 400); return
-            code, out, err = run_docker(["inspect", cid], timeout=10)
-            detail = {}
-            if code == 0 and out.strip():
-                try:
-                    detail = json.loads(out)[0] if out.strip().startswith("[") else json.loads(out)
-                except Exception:
-                    pass
-            self._json({"detail": detail, "error": err if code else ""})
+            self._json(_inspect_detail(cid))
             return
 
         # --- images ---
@@ -643,14 +679,7 @@ class Handler(BaseHTTPRequestHandler):
             img = unquote(m.group(1))
             if not safe_id(img):
                 self._json({"error": "invalid image"}, 400); return
-            code, out, err = run_docker(["inspect", img], timeout=10)
-            detail = {}
-            if code == 0 and out.strip():
-                try:
-                    detail = json.loads(out)[0] if out.strip().startswith("[") else json.loads(out)
-                except Exception:
-                    pass
-            self._json({"detail": detail, "error": err if code else ""})
+            self._json(_inspect_detail(img))
             return
 
         # --- volumes ---
@@ -956,7 +985,10 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, ValueError) as exc:
                     code, out, err = 1, "", str(exc)
                 if action == "remove" and code == 0:
-                    shutil.rmtree(proj_dir, ignore_errors=True)
+                    try:
+                        _remove_compose_project(proj_dir, yml_path)
+                    except OSError as exc:
+                        code, err = 1, f"容器已停止，项目目录删除失败，请重试（{exc}）"
             log_op("Compose " + action, proj, code == 0, err if code else "")
             self._json({"ok": code == 0, "output": out, "error": err if code else ""})
             return

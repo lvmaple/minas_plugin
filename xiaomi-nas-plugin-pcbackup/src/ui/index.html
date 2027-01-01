@@ -107,7 +107,7 @@
         <div class="del-mode" id="delConfirmRow" hidden>
           <span class="label">PC 上已删除的文件，在 NAS 端如何处理：</span>
           <label class="check"><input type="radio" name="delMode" value="del" checked>
-            <span>改名为 <code>.del</code>（保留数据，可恢复）</span></label>
+            <span>改名保留为 <code>.del</code> 文件（仅保留最新一份，与用户文件重名时自动加标识）</span></label>
           <label class="check"><input type="radio" name="delMode" value="delete">
             <span class="danger-text">直接删除（不可恢复）</span></label>
         </div>
@@ -180,7 +180,7 @@
     <label class="field"><span>任务名称</span><input id="fJobName" placeholder="如：我的文档"></label>
     <label class="field"><span>备份到「我的数据」下的子目录</span><input id="fJobSub" placeholder="pcbackup/我的文档"></label>
     <p class="meta muted">完整路径：<span id="fJobDestPreview" class="mono">—</span></p>
-    <label class="field"><span>排除规则（每行一个，支持 * 通配，目录以 / 结尾）</span>
+    <label class="field"><span>排除规则（每行一个，支持 * 和 ? 通配，目录以 / 结尾）</span>
       <textarea id="fJobExclude" rows="8"></textarea></label>
     <p class="meta muted">PC 目录在「开始备份」页选择；任务会记住上次使用的目录</p>
     <div class="btn-row">
@@ -203,6 +203,6 @@
 </div>
 
 <div id="toasts"></div>
-  <script src="app.js?v=1.6.4-6"></script>
+  <script src="app.js?v=1.6.4-7"></script>
 </body>
 </html>
