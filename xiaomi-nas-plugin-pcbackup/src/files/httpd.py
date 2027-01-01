@@ -387,11 +387,17 @@ def _delete_archive_source(manifest, path):
     return None
 
 
+def _blocked_by_delete_archive(job, rel, dest):
+    # 旧续传计划可能没有迁移步骤，发布前不能直接覆盖仍在原处的删除归档。
+    return (rel.endswith(DEL_SUFFIX) and _delete_archive_source(load_manifest(job), rel) is not None
+            and os.path.lexists(dest))
+
+
 def _apply_line(m, ln):
     """把一行日志操作应用到内存态。写侧（manifest_* 助手）与放侧（_fold）共用，
     操作语义单点维护。行格式：
     {"op":"up","p":rel,"s","m","t"[,"adopted"]} / {"op":"del","p"[,"archive"]}
-    {"op":"excl","p"} / {"op":"excl_clear"} / {"op":"meta","folder"}"""
+    {"op":"archive_move","p","archive"} / {"op":"excl","p"} / {"op":"excl_clear"} / {"op":"meta","folder"}"""
     op = ln.get("op")
     if op == "source_switch":
         # 旧版无标识任务会枚举所有日志，不能读入尚未发布的新清单。
@@ -431,8 +437,9 @@ def _apply_line(m, ln):
             m["previous_source"].pop(p, None)
         if p in excl:
             excl.remove(p)
-    elif op == "del":
-        files.pop(p, None)
+    elif op in ("del", "archive_move"):
+        if op == "del":
+            files.pop(p, None)
         if ln.get("archive"):
             m.setdefault("delete_archives", {})[p] = ln["archive"]
     elif op == "excl":
@@ -904,8 +911,21 @@ def _archive_name(rel):
     return rel + "." + uuid.uuid4().hex[:8] + DEL_SUFFIX
 
 
-def _plan_type_archives(upload, directories, snapshot, retained):
-    """保留同名目录，以及旧来源或排除清单中挡住新目录的文件。"""
+def _reserved_delete_paths(paths):
+    """用户的 .del 文件及作为父目录的 .del 路径都不能用于归档。"""
+    reserved = set()
+    for path in paths:
+        if DEL_SUFFIX not in path:
+            continue
+        while path:
+            if path.endswith(DEL_SUFFIX):
+                reserved.add(path)
+            path = path.rpartition("/")[0]
+    return reserved
+
+
+def _plan_type_archives(upload, directories, snapshot, retained, manifest, reserved):
+    """保留同名目录、挡住新目录的旧文件，以及占用本轮 PC 路径的删除归档。"""
     conflicts = {rel for rel, _ in upload if rel in directories}
     if retained:
         for rel, _ in upload:
@@ -915,7 +935,40 @@ def _plan_type_archives(upload, directories, snapshot, retained):
                     conflicts.add(parent)
                     break
                 parent = parent.rpartition("/")[0]
-    return {rel: _archive_name(rel) for rel in sorted(conflicts)}
+    moves = {rel: _archive_name(rel) for rel in sorted(conflicts)}
+    for rel in reserved:
+        original = _delete_archive_source(manifest, rel)
+        if original is not None and rel in snapshot:
+            target = _archive_name(original)
+            while target in reserved or target in snapshot or target in directories:
+                target = _archive_name(original)
+            moves[rel] = target
+    return moves
+
+
+def _move_delete_archive(job, manifest, original, target_rel):
+    """在任务锁内迁移可确认归属的归档，不改变原文件是否仍在备份清单中。"""
+    previous = manifest["delete_archives"][original]
+    source = safe_join(job["destination"], previous["path"])
+    target = safe_join(job["destination"], target_rel)
+    if source is None or target is None:
+        return 400, "归档路径非法"
+    expected = previous.get("identity")
+    moved = os.path.lexists(source)
+    if moved:
+        if not expected or _archive_identity(source) != expected:
+            return 409, "删除归档已被修改，请移开冲突文件后重新扫描"
+        if os.path.lexists(target):
+            return 409, "归档路径已被占用，请重新扫描"
+        os.rename(source, target)
+    # 改名会改变 ctime。若在改名后、记账前中断，仅对同一文件补记新身份。
+    identity = _archive_identity(target)
+    if not expected or not identity or dict(expected, ctime_ns=identity["ctime_ns"]) != identity:
+        return 409, "无法确认迁移后的删除归档，请检查后重新扫描"
+    line = {"op": "archive_move", "p": original, "archive": {"path": target_rel, "identity": identity}}
+    _run_append(job, [line])
+    _apply_line(manifest, line)
+    return 200, int(moved)
 
 
 @_job_operation(exclusive=True)
@@ -936,6 +989,13 @@ def prepare_type_conflicts(job, run_id):
         archives = record.get("type_archives", {})
         old_directories = {rel for rel, _, _ in record["files"] if rel in archives}
         for rel, archive_rel in archives.items():
+            original = _delete_archive_source(manifest, rel)
+            if original is not None:
+                code, result = _move_delete_archive(job, manifest, original, archive_rel)
+                if code != 200:
+                    return code, result
+                archived += result
+                continue
             source = safe_join(job["destination"], rel)
             target = safe_join(job["destination"], archive_rel)
             if source is None or target is None:
@@ -1382,6 +1442,7 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
         if adopted_entries:
             manifest_upsert(job, adopted_entries)   # 批量追加运行日志行
         manifest_meta(job, folder)
+        st["reserved_del"] = _reserved_delete_paths(incoming)
         st["plan"] = {
             "scan_id": st["scan_id"],
             "generation": _native_generation(job),
@@ -1395,7 +1456,8 @@ def _scan_worker(job, folder, incoming, manifest, prune=False):
             "deleted": sorted(rel for rel in manifest["files"] if rel not in incoming),
             "excluded_kept": len(manifest.get("excluded") or []),
             "prune_excluded": prune,
-            "type_archives": _plan_type_archives(upload, directories, snapshot, retained),
+            "type_archives": _plan_type_archives(upload, directories, snapshot, retained,
+                                                manifest, st["reserved_del"]),
         }
         st["phase"] = "done"
     except Exception as e:
@@ -1960,6 +2022,8 @@ def finalize_native_upload(job, body):
             if entry.get("native_token") == token and entry.get("s") == size and entry.get("m") == mtime:
                 return 200, {"path": rel, "size": size, "committed": True}
         else:
+            if _blocked_by_delete_archive(job, rel, dest):
+                return 409, "上传路径与删除归档冲突，请重新扫描目录"
             paths = _native_paths(record)
             if paths is None:
                 return 400, "原生上传临时目录非法"
@@ -2019,6 +2083,8 @@ def commit_file(job, rel, size, mtime):
         actual = os.path.getsize(part)
         if size is not None and actual != size:
             return 409, {"reason": "size_mismatch", "part_size": actual}
+        if _blocked_by_delete_archive(job, rel, destf):
+            return 409, "上传路径与删除归档冲突，请重新扫描目录"
         with open(part, "r+b") as f:
             os.fsync(f.fileno())
         os.replace(part, destf)
@@ -2090,12 +2156,26 @@ def tombstone(job, paths, mode="del"):
     with _job_lock(job["id"]):
         m = load_manifest(job)
         if mode != "delete":
-            # 删除在上传前执行。为本轮 PC 文件预留名字，重启后从续传计划恢复。
-            incoming = _SCAN_STATE.get(job["id"], {}).get("incoming")
+            # 删除早于 prepare-paths。重启后从续传计划还原本轮的文件名和父目录。
+            state = _SCAN_STATE.get(job["id"], {})
+            incoming = state.get("reserved_del")
+            plan = state.get("plan")
             if incoming is None:
-                pending = load_resume(job) or {}
-                incoming = {p for p, _, _ in pending.get("files", ()) if p.endswith(DEL_SUFFIX)}
+                plan = load_resume(job) or {}
+                incoming = _reserved_delete_paths(p for p, _, _ in plan.get("files", ()))
+            moves = plan.get("type_archives", {})
             excluded = set(m["excluded"])
+            # 同轮再次删除原文件时，要复用迁移后的归档。先处理冲突，避免中途
+            # 返回 409 时，本批前面的文件已改名却还没有记录删除。
+            if moves:
+                for rel in paths:
+                    if not validate_rel(rel) or rel not in m["files"]:
+                        continue
+                    previous = m.get("delete_archives", {}).get(rel)
+                    if previous and previous["path"] in moves:
+                        code, result = _move_delete_archive(job, m, rel, moves[previous["path"]])
+                        if code != 200:
+                            return code, result
         for rel in paths:
             if not validate_rel(rel):
                 results.append({"p": rel, "status": "invalid"})
